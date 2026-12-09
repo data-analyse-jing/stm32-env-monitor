@@ -1,0 +1,22 @@
+# Keil 编译产物
+MDK-ARM/EnvMonitor/
+MDK-ARM/RTE/
+MDK-ARM/DebugConfig/
+MDK-ARM/*.lst
+MDK-ARM/build_log.txt
+MDK-ARM/*.uvguix.*
+
+# 目标文件
+*.o
+*.crf
+*.d
+*.axf
+*.hex
+*.bin
+*.map
+*.lst
+
+# 系统/编辑器
+*.log
+.idea/
+.vscode/
