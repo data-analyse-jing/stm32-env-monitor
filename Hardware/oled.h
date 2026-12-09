@@ -13,5 +13,8 @@ void OLED_ShowChar(uint8_t Line, uint8_t Column, char Char);
 void OLED_ShowString(uint8_t Line, uint8_t Column, char *String);
 /* 显示无符号十进制数，Length 为位数 */
 void OLED_ShowNum(uint8_t Line, uint8_t Column, uint32_t Number, uint8_t Length);
+/* 显示带小数的浮点数（非负）：IntDigits 整数位数，DecDigits 小数位数 */
+void OLED_ShowFloat(uint8_t Line, uint8_t Column, float Num,
+                    uint8_t IntDigits, uint8_t DecDigits);
 
 #endif

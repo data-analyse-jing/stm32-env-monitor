@@ -94,6 +94,41 @@ void OLED_ShowNum(uint8_t Line, uint8_t Column, uint32_t Number, uint8_t Length)
     }
 }
 
+/* 显示带小数的浮点数（非负）
+ * Line/Column：起点行、列；Num：数值
+ * IntDigits：整数部分位数；DecDigits：小数部分位数
+ * 思路：放大成整数再拆位，小数点单独画 '.'
+ */
+void OLED_ShowFloat(uint8_t Line, uint8_t Column, float Num,
+                    uint8_t IntDigits, uint8_t DecDigits)
+{
+    uint32_t scale;          /* 10 的小数次方，如 1 位小数 = 10 */
+    uint32_t scaled;          /* 放大四舍五入后的整数 */
+    uint32_t intPart;        /* 整数部分 */
+    uint32_t decPart;        /* 小数部分（按 DecDigits 位） */
+    uint8_t i;
+
+    scale = OLED_Pow(10, DecDigits);                 /* 计算放大倍数 */
+    scaled = (uint32_t)(Num * scale + 0.5f);          /* 乘倍数后四舍五入 */
+    intPart = scaled / scale;                         /* 整数部分 = 商 */
+    decPart = scaled % scale;                          /* 小数部分 = 余数 */
+
+    /* 整数部分：从高位到低位逐位画 */
+    for (i = 0; i < IntDigits; i++)
+    {
+        OLED_ShowChar(Line, Column + i,
+                      intPart / OLED_Pow(10, IntDigits - i - 1) % 10 + '0');
+    }
+    /* 小数点：紧跟整数部分 */
+    OLED_ShowChar(Line, Column + IntDigits, '.');
+    /* 小数部分：不足 DecDigits 位时前面补 0 */
+    for (i = 0; i < DecDigits; i++)
+    {
+        OLED_ShowChar(Line, Column + IntDigits + 1 + i,
+                      decPart / OLED_Pow(10, DecDigits - i - 1) % 10 + '0');
+    }
+}
+
 /* OLED 初始化：上电等待 + 命令序列 + 清屏 */
 void OLED_Init(void)
 {

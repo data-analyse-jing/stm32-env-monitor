@@ -93,7 +93,7 @@ int main(void)
   MX_I2C1_Init();
   /* USER CODE BEGIN 2 */
   OLED_Init();
-  OLED_ShowString(1, 1, "Hello STM32");
+  OLED_ShowString(1, 1, "Env Monitor");
   /* USER CODE END 2 */
 
   /* Infinite loop */
@@ -103,13 +103,29 @@ int main(void)
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
+	/* 按键扫描：按一次翻转一次 LED */
 	if (Key_Scan() == KEY_PRESSED)
     {
       Led_Toggle();
     }
 
+    /* 演示占位数据：每 500ms 小幅波动，验证局部刷新不闪
+       SHT30 到货后，把下面两行换成传感器实测值即可 */
+    {
+      static uint8_t tick = 0;
+      float temp = 25.0f + (tick % 10) * 0.3f;   /* 温度占位 25.0~27.7℃ */
+      float humi = 50.0f + (tick % 7);           /* 湿度占位 50~56% */
+      tick++;
 
+      OLED_ShowString(2, 1, "Temp:");
+      OLED_ShowFloat(2, 7, temp, 2, 1);          /* 整数 2 位 + 1 位小数 */
+      OLED_ShowChar(2, 12, 'C');
+      OLED_ShowString(3, 1, "Humi:");
+      OLED_ShowFloat(3, 7, humi, 2, 1);
+      OLED_ShowChar(3, 12, '%');
+    }
 
+    HAL_Delay(500);
   }
   /* USER CODE END 3 */
 }
