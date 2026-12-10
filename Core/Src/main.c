@@ -25,6 +25,7 @@
 #include "key.h"
 #include "oled.h"
 #include "beep.h"
+#include "protocol.h"
 #include <stdio.h>
 /* USER CODE END Includes */
 
@@ -163,6 +164,30 @@ int main(void)
   /* USER CODE BEGIN 2 */
   OLED_Init();
   OLED_ShowString(1, 1, "Env Monitor");
+
+  /* 帧协议自检：打包一帧 → 逐字节喂回解包，校验应通过 */
+  {
+    uint8_t frame[16];
+    ProtoFrame_t frame_rx;
+    uint16_t flen = Protocol_PackTempHumi(frame, 25.3f, 56.0f);
+    uint8_t res = PROTO_PARSE_NONE;
+    for (uint16_t i = 0; i < flen; i++)
+    {
+        res = Protocol_ParseByte(frame[i], &frame_rx);
+    }
+    printf("[PROTO] self-test pack/parse: %s (cmd=%d len=%d)\r\n",
+           res == PROTO_PARSE_OK ? "OK" : "FAIL", frame_rx.cmd, frame_rx.len);
+
+    /* 故意改坏数据域第 0 字节再解包，应判校验失败 */
+    frame[4] ^= 0xFF;
+    res = PROTO_PARSE_NONE;
+    for (uint16_t i = 0; i < flen; i++)
+    {
+        res = Protocol_ParseByte(frame[i], &frame_rx);
+    }
+    printf("[PROTO] self-test bad-checksum: %s\r\n",
+           res == PROTO_PARSE_BAD_SUM ? "DETECTED" : "MISS");
+  }
   /* USER CODE END 2 */
 
   /* Infinite loop */
@@ -218,8 +243,10 @@ int main(void)
     /* 5) 页面调度：画当前页 */
     ui_task(temp, humi);
 
-    /* 6) 串口上报：经 USART1 发给电脑串口助手 */
-    printf("T=%.1f C  H=%.1f %%\r\n", temp, humi);
+    /* 6) 串口上报：二进制协议帧（经 USART1 发给电脑/云端解析） */
+    uint8_t tx_buf[16];
+    uint16_t tx_len = Protocol_PackTempHumi(tx_buf, temp, humi);
+    HAL_UART_Transmit(&huart1, tx_buf, tx_len, HAL_MAX_DELAY);
 
     HAL_Delay(500);
   }
@@ -363,7 +390,13 @@ static void MX_GPIO_Init(void)
   HAL_GPIO_Init(KEY_GPIO_Port, &GPIO_InitStruct);
 
   /* USER CODE BEGIN MX_GPIO_Init_2 */
-
+  /* 蜂鸣器 PB12：有源低电平触发（0 响 / 1 停），上电默认停响=高电平 */
+  HAL_GPIO_WritePin(BEEP_GPIO_Port, BEEP_Pin, GPIO_PIN_SET);
+  GPIO_InitStruct.Pin = BEEP_Pin;
+  GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
+  GPIO_InitStruct.Pull = GPIO_NOPULL;
+  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
+  HAL_GPIO_Init(BEEP_GPIO_Port, &GPIO_InitStruct);
   /* USER CODE END MX_GPIO_Init_2 */
 }
 

@@ -63,7 +63,8 @@ void Error_Handler(void);
 #define KEY_GPIO_Port GPIOA
 
 /* USER CODE BEGIN Private defines */
-
+#define BEEP_Pin GPIO_PIN_12
+#define BEEP_GPIO_Port GPIOB
 /* USER CODE END Private defines */
 
 #ifdef __cplusplus
