@@ -99,7 +99,8 @@ uint8_t Protocol_ParseByte(uint8_t b, ProtoFrame_t *out)
         s_cmd = b;
         s_sum += b;                        /* 累加命令字 */
         s_idx = 0;
-        s_state = PS_WAIT_DATA;
+        /* 数据域长度为 0 时没有数据字节，直接去等校验和 */
+        s_state = (s_len == 0) ? PS_WAIT_SUM : PS_WAIT_DATA;
         return PROTO_PARSE_NONE;
 
     case PS_WAIT_DATA:

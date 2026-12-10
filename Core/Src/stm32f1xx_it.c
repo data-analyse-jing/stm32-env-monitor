@@ -199,5 +199,11 @@ void SysTick_Handler(void)
 /******************************************************************************/
 
 /* USER CODE BEGIN 1 */
+extern UART_HandleTypeDef huart1;
 
+/* USART1 中断服务函数：交给 HAL 库判断是接收/发送/错误哪种中断 */
+void USART1_IRQHandler(void)
+{
+  HAL_UART_IRQHandler(&huart1);
+}
 /* USER CODE END 1 */

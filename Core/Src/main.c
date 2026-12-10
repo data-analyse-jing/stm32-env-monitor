@@ -64,6 +64,9 @@ UART_HandleTypeDef huart1;
 
 /* USER CODE BEGIN PV */
 static uint8_t alarm_flag = 0;   /* 0=正常，1=报警中，上电先正常 */
+static uint8_t rx_byte = 0;                    /* 单次中断收到的一个字节 */
+static ProtoFrame_t rx_frame;                   /* 解析完成的一帧 */
+static volatile uint8_t rx_frame_ready = 0;    /* 1=中断收到完整一帧，待主循环处理 */
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -188,6 +191,9 @@ int main(void)
     printf("[PROTO] self-test bad-checksum: %s\r\n",
            res == PROTO_PARSE_BAD_SUM ? "DETECTED" : "MISS");
   }
+
+  /* 启动 USART1 中断接收：来一个字节就进一次接收回调 */
+  HAL_UART_Receive_IT(&huart1, &rx_byte, 1);
   /* USER CODE END 2 */
 
   /* Infinite loop */
@@ -247,6 +253,14 @@ int main(void)
     uint8_t tx_buf[16];
     uint16_t tx_len = Protocol_PackTempHumi(tx_buf, temp, humi);
     HAL_UART_Transmit(&huart1, tx_buf, tx_len, HAL_MAX_DELAY);
+
+    /* 7) 处理中断收到的下行命令帧（中断只置标志，这里才做解析后的动作） */
+    if (rx_frame_ready)
+    {
+        rx_frame_ready = 0;
+        printf("[UART] rx cmd=0x%02X len=%d\r\n", rx_frame.cmd, rx_frame.len);
+        /* 后续按 cmd 分发：查询状态 / 设置阈值等命令 */
+    }
 
     HAL_Delay(500);
   }
@@ -406,6 +420,21 @@ int fputc(int ch, FILE *f)
 {
     HAL_UART_Transmit(&huart1, (uint8_t *)&ch, 1, HAL_MAX_DELAY);
     return ch;
+}
+
+/* USART1 接收完成回调：中断里只喂字节、存结果、置标志，重活放主循环 */
+void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
+{
+    if (huart->Instance == USART1)
+    {
+        uint8_t res = Protocol_ParseByte(rx_byte, &rx_frame);
+        if (res == PROTO_PARSE_OK)
+        {
+            rx_frame_ready = 1;        /* 完整一帧，通知主循环处理 */
+        }
+        /* 校验失败（BAD_SUM）：当前先忽略，可在此累加错误计数 */
+        HAL_UART_Receive_IT(&huart1, &rx_byte, 1);  /* 重新挂接收，准备下一字节 */
+    }
 }
 /* USER CODE END 4 */
 
