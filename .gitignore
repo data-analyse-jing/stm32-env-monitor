@@ -4,7 +4,9 @@ MDK-ARM/RTE/
 MDK-ARM/DebugConfig/
 MDK-ARM/*.lst
 MDK-ARM/build_log.txt
+MDK-ARM/build_cli.txt
 MDK-ARM/*.uvguix.*
+MDK-ARM/*.txt
 
 # 目标文件
 *.o

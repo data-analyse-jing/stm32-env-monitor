@@ -28,7 +28,16 @@
 
 /* Private typedef -----------------------------------------------------------*/
 /* USER CODE BEGIN PTD */
+/* 三个页面编号：枚举给数字起名，避免裸写 0/1/2 */
+typedef enum {
+    PAGE_MAIN = 0,   /* 主界面：实时温湿度 */
+    PAGE_MAX,        /* 极值：最高/最低温湿度（占位） */
+    PAGE_SET,        /* 设置：报警阈值（占位） */
+    PAGE_NUM         /* 页面总数，固定放最后，用来取模 */
+} PageId_t;
 
+static PageId_t page_idx = PAGE_MAIN;  /* 当前在哪一页，上电默认主界面 */
+static uint8_t ui_redraw = 1;          /* 1=整页重绘；0=只局部刷新数字 */
 /* USER CODE END PTD */
 
 /* Private define ------------------------------------------------------------*/
@@ -58,6 +67,56 @@ static void MX_I2C1_Init(void);
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
+/* 主界面：标签 + 数字 */
+static void Draw_Main(float temp, float humi)
+{
+    OLED_ShowString(1, 1, "Env Monitor");
+    OLED_ShowString(2, 1, "Temp:");
+    OLED_ShowChar(2, 12, 'C');
+    OLED_ShowString(3, 1, "Humi:");
+    OLED_ShowChar(3, 12, '%');
+    OLED_ShowFloat(2, 7, temp, 2, 1);
+    OLED_ShowFloat(3, 7, humi, 2, 1);
+}
+
+/* 极值页：占位，等统计最高/最低后接真实值 */
+static void Draw_Max(void)
+{
+    OLED_ShowString(1, 1, "Max / Min");
+    OLED_ShowString(2, 1, "T: -- / --");
+    OLED_ShowString(3, 1, "H: -- / --");
+}
+
+/* 设置页：占位，等报警阈值确定后接真实值 */
+static void Draw_Set(void)
+{
+    OLED_ShowString(1, 1, "Settings");
+    OLED_ShowString(2, 1, "Temp ALM: 30 C");
+    OLED_ShowString(3, 1, "Humi ALM: 70 %");
+}
+
+static void ui_task(float temp, float humi)
+{
+    /* 切页才清屏整页重画；同页内数字变化不清屏，避免闪 */
+    if (ui_redraw)
+    {
+        OLED_Clear();
+        switch (page_idx)
+        {
+            case PAGE_MAIN: Draw_Main(temp, humi); break;
+            case PAGE_MAX:  Draw_Max(); break;
+            case PAGE_SET:  Draw_Set(); break;
+        }
+        ui_redraw = 0;   /* 重绘完成，把标志清掉 */
+    }
+
+    /* 同页内：只局部刷新实时数字（目前只有主界面有实时值） */
+    if (page_idx == PAGE_MAIN)
+    {
+        OLED_ShowFloat(2, 7, temp, 2, 1);
+        OLED_ShowFloat(3, 7, humi, 2, 1);
+    }
+}
 
 /* USER CODE END 0 */
 
@@ -103,27 +162,21 @@ int main(void)
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
-	/* 按键扫描：按一次翻转一次 LED */
-	if (Key_Scan() == KEY_PRESSED)
+	/* 1) 按键扫描：按下才翻一页 */
+    if (Key_Scan() == KEY_PRESSED)
     {
-      Led_Toggle();
+        page_idx = (PageId_t)((page_idx + 1) % PAGE_NUM);  /* 循环翻页：0→1→2→0，强转回枚举类型 */
+        ui_redraw = 1;                          /* 通知 UI：整页重绘 */
     }
 
-    /* 演示占位数据：每 500ms 小幅波动，验证局部刷新不闪
-       SHT30 到货后，把下面两行换成传感器实测值即可 */
-    {
-      static uint8_t tick = 0;
-      float temp = 25.0f + (tick % 10) * 0.3f;   /* 温度占位 25.0~27.7℃ */
-      float humi = 50.0f + (tick % 7);           /* 湿度占位 50~56% */
-      tick++;
+    /* 2) 占位数据（SHT30/NTC 到货后换成实测值） */
+    static uint8_t tick = 0;
+    float temp = 25.0f + (tick % 10) * 0.3f;
+    float humi = 50.0f + (tick % 7);
+    tick++;
 
-      OLED_ShowString(2, 1, "Temp:");
-      OLED_ShowFloat(2, 7, temp, 2, 1);          /* 整数 2 位 + 1 位小数 */
-      OLED_ShowChar(2, 12, 'C');
-      OLED_ShowString(3, 1, "Humi:");
-      OLED_ShowFloat(3, 7, humi, 2, 1);
-      OLED_ShowChar(3, 12, '%');
-    }
+    /* 3) 页面调度：画当前页 */
+    ui_task(temp, humi);
 
     HAL_Delay(500);
   }
