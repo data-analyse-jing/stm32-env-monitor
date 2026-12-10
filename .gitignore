@@ -22,3 +22,6 @@ MDK-ARM/*.txt
 *.log
 .idea/
 .vscode/
+
+# CubeMX 本地工程索引（可由 .ioc 重建）
+.mxproject

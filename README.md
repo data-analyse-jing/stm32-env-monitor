@@ -16,6 +16,35 @@
 
 现阶段缺件未到货，先用占位数据打通「采集 → 显示 → 切页」主链路；传感器与联网模块到货后按规划逐步替换/接入。
 
+## 系统框图
+
+```mermaid
+flowchart LR
+    subgraph IN[输入侧]
+        SHT[SHT30 温湿度<br/>I2C · 待接]
+        NTC[NTC 热敏电阻<br/>ADC · 待接]
+        KEY[按键 KEY<br/>GPIO · PA0]
+    end
+    subgraph MCU[STM32F103C8T6 · HAL]
+        CORE[采集 → 状态机<br/>页面调度 / 报警判断]
+    end
+    subgraph OUT[输出侧]
+        OLED[OLED 128×64<br/>I2C · PB8/PB9]
+        LED[LED · PC13]
+        BZ[蜂鸣器 · PB12]
+        U1[USART1 → 电脑]
+        ESP[ESP8266 · USART2<br/>→ 云平台]
+    end
+    SHT --> CORE
+    NTC --> CORE
+    KEY --> CORE
+    CORE --> OLED
+    CORE --> LED
+    CORE --> BZ
+    CORE --> U1
+    CORE --> ESP
+```
+
 ## 二、功能与进度
 
 - [x] 工程骨架：Core/Src+Inc、Drivers、Hardware 组，Include Path 配置
@@ -55,6 +84,7 @@ EnvMonitor/
 │   ├── oled.c/oled.h    # SSD1306 OLED 驱动
 │   └── oled_font.h      # 8×16 ASCII 字库
 ├── MDK-ARM/        # Keil 工程（uvprojx/uvoptx/启动文件）
+├── docs/           # 演示截图等图片资料
 └── EnvMonitor.ioc  # CubeMX 配置
 ```
 
