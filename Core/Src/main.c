@@ -24,6 +24,7 @@
 #include "led.h"
 #include "key.h"
 #include "oled.h"
+#include "beep.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -42,7 +43,11 @@ static uint8_t ui_redraw = 1;          /* 1=整页重绘；0=只局部刷新数�
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
-
+/* 报警阈值：HIGH=报警线，BACK=恢复线（回差内保持原状态）*/
+#define TEMP_ALARM_HIGH   30.0f   /* 温度 ≥ 30℃ 报警 */
+#define TEMP_ALARM_BACK   28.0f   /* 温度 ≤ 28℃ 才解除（回差 2℃）*/
+#define HUMI_ALARM_HIGH   70.0f   /* 湿度 ≥ 70% 报警 */
+#define HUMI_ALARM_BACK   65.0f   /* 湿度 ≤ 65% 才解除（回差 5%）*/
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -54,7 +59,7 @@ static uint8_t ui_redraw = 1;          /* 1=整页重绘；0=只局部刷新数�
 I2C_HandleTypeDef hi2c1;
 
 /* USER CODE BEGIN PV */
-
+static uint8_t alarm_flag = 0;   /* 0=正常，1=报警中，上电先正常 */
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -175,7 +180,37 @@ int main(void)
     float humi = 50.0f + (tick % 7);
     tick++;
 
-    /* 3) 页面调度：画当前页 */
+    /* 3) 报警状态机：双阈值迟滞判断 */
+    if (alarm_flag == 0)
+    {
+        /* 正常态：任一超限 → 进入报警 */
+        if (temp >= TEMP_ALARM_HIGH || humi >= HUMI_ALARM_HIGH)
+        {
+            alarm_flag = 1;
+        }
+    }
+    else
+    {
+        /* 报警态：两个都回落到恢复线以下 → 解除 */
+        if (temp <= TEMP_ALARM_BACK && humi <= HUMI_ALARM_BACK)
+        {
+            alarm_flag = 0;
+        }
+    }
+
+    /* 4) 报警动作：报警态 LED 慢闪 + 蜂鸣器响；正常则熄灭停响 */
+    if (alarm_flag)
+    {
+        Led_Toggle();
+        Beep_On();
+    }
+    else
+    {
+        Led_Off();
+        Beep_Off();
+    }
+
+    /* 5) 页面调度：画当前页 */
     ui_task(temp, humi);
 
     HAL_Delay(500);
@@ -279,6 +314,14 @@ static void MX_GPIO_Init(void)
   GPIO_InitStruct.Pull = GPIO_NOPULL;
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
   HAL_GPIO_Init(LED_GPIO_Port, &GPIO_InitStruct);
+
+  /*Configure GPIO pin : BEEP_Pin（有源蜂鸣器，初始停）*/
+  HAL_GPIO_WritePin(BEEP_GPIO_Port, BEEP_Pin, GPIO_PIN_SET);
+  GPIO_InitStruct.Pin = BEEP_Pin;
+  GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
+  GPIO_InitStruct.Pull = GPIO_NOPULL;
+  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
+  HAL_GPIO_Init(BEEP_GPIO_Port, &GPIO_InitStruct);
 
   /*Configure GPIO pin : KEY_Pin */
   GPIO_InitStruct.Pin = KEY_Pin;

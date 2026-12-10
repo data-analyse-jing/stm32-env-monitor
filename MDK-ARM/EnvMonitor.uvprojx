@@ -550,6 +550,11 @@
               <FileType>1</FileType>
               <FilePath>..\Hardware\oled.c</FilePath>
             </File>
+            <File>
+              <FileName>beep.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\Hardware\beep.c</FilePath>
+            </File>
           </Files>
         </Group>
         <Group>
