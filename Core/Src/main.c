@@ -26,6 +26,7 @@
 #include "oled.h"
 #include "beep.h"
 #include "protocol.h"
+#include "sht30.h"
 #include <stdio.h>
 /* USER CODE END Includes */
 
@@ -210,11 +211,9 @@ int main(void)
         ui_redraw = 1;                          /* 通知 UI：整页重绘 */
     }
 
-    /* 2) 占位数据（SHT30/NTC 到货后换成实测值） */
-    static uint8_t tick = 0;
-    float temp = 25.0f + (tick % 10) * 0.3f;
-    float humi = 50.0f + (tick % 7);
-    tick++;
+    /* 2) 读取 SHT30 真实温湿度；static 保留上次值，读取失败不刷新 */
+    static float temp = 25.0f, humi = 50.0f;
+    (void)SHT30_Read(&temp, &humi);
 
     /* 3) 报警状态机：双阈值迟滞判断 */
     if (alarm_flag == 0)

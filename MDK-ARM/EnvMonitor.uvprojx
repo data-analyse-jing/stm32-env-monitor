@@ -615,6 +615,11 @@
               <FileType>1</FileType>
               <FilePath>..\Hardware\protocol.c</FilePath>
             </File>
+            <File>
+              <FileName>sht30.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\Hardware\sht30.c</FilePath>
+            </File>
           </Files>
         </Group>
         <Group>
