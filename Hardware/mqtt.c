@@ -15,6 +15,10 @@ static volatile uint16_t mqtt_rx_len = 0;
 /* 发送报文临时缓冲：CONNECT/SUBSCRIBE/PUBLISH 组好的字节先放这里再发出 */
 #define MQTT_TX_PKT_SIZE   256
 
+/* 连接状态与心跳计时 */
+static volatile uint8_t  mqtt_connected = 0;   /* 1=握手成功、在线；0=离线/待重连 */
+static uint32_t last_ping_tick = 0;            /* 最近一次发 PINGREQ 的时刻（HAL_GetTick） */
+
 /* ====================== 底层收发辅助 ====================== */
 
 /* 清空接收缓冲（发新命令前调用，避免上一条旧应答干扰判断） */
@@ -270,9 +274,12 @@ uint8_t Mqtt_Connect(void)
     if (Mqtt_WaitBin(connack, sizeof(connack), 5000) == 0)
     {
         printf("[MQTT] CONNACK FAIL\r\n");
+        mqtt_connected = 0;
         return 0;
     }
 
+    mqtt_connected = 1;   /* 握手被接受，标记在线 */
+    last_ping_tick = HAL_GetTick();
     return 1;
 }
 
@@ -309,9 +316,116 @@ uint8_t Mqtt_Publish(const char *json)
 void Mqtt_OnRxByte(uint8_t b)
 {
     /* 缓冲没满就追加；满了就不再塞，防止越界。
-     * 下行 +IPD 消息后续在这里解析，当前阶段先缓存。 */
+     * 下行 +IPD 消息在 Mqtt_Task 里解析，中断只缓存。 */
     if (mqtt_rx_len < (MQTT_RX_BUF_SIZE - 1))
     {
         mqtt_rx_buf[mqtt_rx_len++] = b;
     }
+}
+
+/* ====================== 下行解析 / 心跳 / 连接维护 ====================== */
+
+/* 弱定义下行回调：main.c 覆盖实现；未覆盖时为空动作 */
+__weak void Mqtt_OnDownPayload(const char *topic, const char *payload)
+{
+    (void)topic; (void)payload;
+}
+
+/* 在接收缓冲里解析一帧 +IPD 下行 PUBLISH，提取主题 + 载荷回调。
+ * 模组下行格式：+IPD,<len>:<PUBLISH 报文>；
+ * PUBLISH：固定头(0x30,剩余长度) + 主题长度U16BE + 主题 + 载荷(QoS0)。
+ * 注：本项目报文短(<128)，剩余长度按单字节解析。
+ */
+static void Mqtt_ParseDownFrame(void)
+{
+    uint16_t i = 0, p;
+    uint32_t dlen;
+    const uint8_t *data;
+    char topic[40];
+    char payload[80];
+
+    /* 1) 定位 "+IPD," */
+    while (i + 5 <= mqtt_rx_len)
+    {
+        if (mqtt_rx_buf[i] == '+' && mqtt_rx_buf[i+1] == 'I' && mqtt_rx_buf[i+2] == 'P'
+            && mqtt_rx_buf[i+3] == 'D' && mqtt_rx_buf[i+4] == ',') break;
+        i++;
+    }
+    if (i + 5 > mqtt_rx_len) return;
+
+    /* 2) 解析逗号后的长度数字 */
+    p = i + 5;
+    dlen = 0;
+    while (p < mqtt_rx_len && mqtt_rx_buf[p] >= '0' && mqtt_rx_buf[p] <= '9')
+    {
+        dlen = dlen * 10 + (mqtt_rx_buf[p] - '0');
+        p++;
+    }
+    if (p >= mqtt_rx_len || mqtt_rx_buf[p] != ':') return;
+    p++;   /* 跳过冒号 */
+
+    /* 3) 冒号后 data 长度应为 dlen，越界丢弃 */
+    if (dlen == 0 || p + dlen > mqtt_rx_len) return;
+    data = &mqtt_rx_buf[p];
+
+    /* 4) 解析 PUBLISH 固定头：b0 高 4 位必须是 0x3（PUBLISH）；b1=剩余长度 */
+    if (dlen < 2) return;
+    if ((data[0] & 0xF0) != 0x30) return;
+    if ((uint16_t)(data[1] + 2) != dlen) return;
+
+    uint16_t tlen = ((uint16_t)data[2] << 8) | data[3];
+    if (4 + tlen > dlen) return;
+    uint16_t pllen = dlen - 4 - tlen;
+
+    if (tlen >= sizeof(topic) || pllen >= sizeof(payload)) return;
+    memcpy(topic, &data[4], tlen); topic[tlen] = '\0';
+    memcpy(payload, &data[4 + tlen], pllen); payload[pllen] = '\0';
+
+    Mqtt_OnDownPayload(topic, payload);
+    Mqtt_BufClear();   /* 解析完清缓冲，避免同一帧重复处理 */
+}
+
+/* 发心跳 PINGREQ：报文 C0 00（类型 0xC0，剩余长度 0）；无需等 PINGRESP */
+static void Mqtt_SendPing(void)
+{
+    uint8_t ping[] = { 0xC0, 0x00 };
+    Mqtt_TcpSendData(ping, sizeof(ping));
+    last_ping_tick = HAL_GetTick();
+}
+
+/* 断线检测：缓冲出现 CLOSED 判定离线 */
+static void Mqtt_CheckOffline(void)
+{
+    if (Mqtt_BufHasText("CLOSED")) mqtt_connected = 0;
+}
+
+/* 主循环调度：离线直接返回；在线则检测断线、解析下行、周期心跳 */
+void Mqtt_Task(void)
+{
+    if (!mqtt_connected) return;
+
+    Mqtt_CheckOffline();
+    if (!mqtt_connected) return;
+
+    Mqtt_ParseDownFrame();
+
+    /* 周期心跳：距上次 PINGREQ 超过 KeepAlive 则发一次 */
+    if ((HAL_GetTick() - last_ping_tick) >= (uint32_t)MQTT_KEEPALIVE_S * 1000)
+    {
+        Mqtt_SendPing();
+    }
+}
+
+uint8_t Mqtt_IsConnected(void)
+{
+    return mqtt_connected;
+}
+
+/* 断线后重新连接：建 TCP + 握手 + 订阅。返回 1=重连成功 */
+uint8_t Mqtt_Reconnect(void)
+{
+    mqtt_connected = 0;
+    if (Mqtt_Connect() == 0) return 0;
+    if (Mqtt_Subscribe() == 0) return 0;
+    return 1;
 }

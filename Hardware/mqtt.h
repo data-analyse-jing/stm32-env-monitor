@@ -34,4 +34,23 @@ uint8_t Mqtt_Publish(const char *json);
  */
 void Mqtt_OnRxByte(uint8_t b);
 
+/* 心跳间隔（秒），与 CONNECT 报文里的 KeepAlive 一致；超时 1.5 倍未心跳 Broker 判离线 */
+#define MQTT_KEEPALIVE_S   60
+
+/* 主循环调度：解析下行 PUBLISH 帧、周期发心跳 PINGREQ、维护连接状态。
+ * 在主循环里反复调用；不在中断里调用。
+ */
+void Mqtt_Task(void);
+
+/* 查询当前 MQTT 是否已连接（握手成功且未判离线）。返回 1=在线，0=离线 */
+uint8_t Mqtt_IsConnected(void);
+
+/* 断线后重新连接：建 TCP + 握手 + 订阅。返回 1=重连成功，0=失败 */
+uint8_t Mqtt_Reconnect(void);
+
+/* 下行 PUBLISH 载荷回调：mqtt 驱动解析出主题 + 载荷后调用，由 main.c 覆盖实现做动作。
+ * topic：主题字符串；payload：载荷字符串（局部缓冲，回调内用完即弃，不要保存指针）
+ */
+void Mqtt_OnDownPayload(const char *topic, const char *payload);
+
 #endif

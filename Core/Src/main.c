@@ -30,6 +30,7 @@
 #include "esp8266.h"
 #include "mqtt.h"
 #include <stdio.h>
+#include <string.h>
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -134,6 +135,38 @@ static void ui_task(float temp, float humi)
     {
         OLED_ShowFloat(2, 7, temp, 2, 1);
         OLED_ShowFloat(3, 7, humi, 2, 1);
+    }
+}
+
+/* 云端下行命令回调：mqtt 解析出主题 + 载荷后调用，按载荷映射到本地动作。
+ * 约定载荷（主题 envmonitor/cmd）：led_on / led_off / beep_on / beep_off */
+void Mqtt_OnDownPayload(const char *topic, const char *payload)
+{
+    if (strcmp(topic, MQTT_TOPIC_DOWN) != 0) return;
+
+    if (strcmp(payload, "led_on") == 0)
+    {
+        Led_On();
+        printf("[MQTT] cmd: led_on\r\n");
+    }
+    else if (strcmp(payload, "led_off") == 0)
+    {
+        Led_Off();
+        printf("[MQTT] cmd: led_off\r\n");
+    }
+    else if (strcmp(payload, "beep_on") == 0)
+    {
+        Beep_On();
+        printf("[MQTT] cmd: beep_on\r\n");
+    }
+    else if (strcmp(payload, "beep_off") == 0)
+    {
+        Beep_Off();
+        printf("[MQTT] cmd: beep_off\r\n");
+    }
+    else
+    {
+        printf("[MQTT] cmd unknown: %s\r\n", payload);
     }
 }
 
@@ -301,11 +334,20 @@ int main(void)
     uint16_t tx_len = Protocol_PackTempHumi(tx_buf, temp, humi);
     HAL_UART_Transmit(&huart1, tx_buf, tx_len, HAL_MAX_DELAY);
 
-    /* 6.5) 周期 MQTT 上报：每 5 个循环（约 2.5s）发布一次温湿度 JSON 到 envmonitor/up */
+    /* 6.5) MQTT 调度：每轮解析下行帧、周期心跳、检测断线 */
+    Mqtt_Task();
+
+    /* 周期上报：每 5 轮（约 2.5s）发布一次温湿度 JSON 到 envmonitor/up */
     static uint8_t pub_cnt = 0;
     if (++pub_cnt >= 5)
     {
         pub_cnt = 0;
+        /* 离线先自动重连（重连后重新握手 + 订阅） */
+        if (!Mqtt_IsConnected())
+        {
+            if (Mqtt_Reconnect()) printf("[MQTT] reconnect OK\r\n");
+            else                   printf("[MQTT] reconnect FAIL\r\n");
+        }
         char json[96];
         snprintf(json, sizeof(json), "{\"temp\":%.1f,\"humi\":%.1f}", temp, humi);
         if (Mqtt_Publish(json))
