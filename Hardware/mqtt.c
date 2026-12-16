@@ -182,6 +182,7 @@ static uint8_t Mqtt_TcpSendData(const uint8_t *data, uint16_t len)
         printf("[MQTT] wait '>' FAIL (len=%d)\r\n", len);
         return 0;
     }
+    HAL_Delay(10);   /* 依据：官方 CIPSEND 回 OK> 后 AT 才准备好接收；老固件 UART 缓冲就绪留余量，避免首字节丢 */
 
     /* 2) 出现 ">" 后紧接着发原始报文（不带 CRLF，二进制原样发出）；检查发送返回值 */
     st = HAL_UART_Transmit(&huart2, (uint8_t *)data, len, 200);
@@ -241,7 +242,10 @@ uint8_t Mqtt_Connect(void)
         return 0;
     }
 
-    /* 2) IP 直连 Broker；以 CIPSTATUS 查到 STATUS:3 作为建连成功的唯一判据 */
+    /* 2) IP 直连 Broker。
+     * 依据（ESP-AT 官方行为）：AT 命令串行执行，连发会回 busy P...；CIPSTART 成功回 CONNECT+OK，
+     * 失败回 ERROR/CLOSED，已存在回 ALREADY CONNECTED。故以「收到 CONNECT 且无 ERROR/FAIL/CLOSED」
+     * 为建连判据，STATUS:3 仅作辅助确认、查不到不否决。 */
     snprintf(cmd, sizeof(cmd), "AT+CIPSTART=\"TCP\",\"%s\",%d", MQTT_HOST_IP, MQTT_PORT);
     for (retry = 0; retry < 3; retry++)
     {
@@ -250,10 +254,21 @@ uint8_t Mqtt_Connect(void)
         Mqtt_SendCmd(cmd);
         if (Mqtt_WaitText("CONNECT", 5000) == 1)
         {
-            HAL_Delay(300);
-            Mqtt_BufClear();
-            Mqtt_SendCmd("AT+CIPSTATUS");
-            if (Mqtt_WaitText("STATUS:3", 6000) == 1) break;   /* STATUS:3 = 已建 TCP 传输，超时放宽容纳 busy 慢响应 */
+            /* 排除失败变种：CONNECT FAIL / ERROR / CLOSED */
+            if (!Mqtt_BufHasText("CONNECT FAIL") && !Mqtt_BufHasText("ERROR") &&
+                !Mqtt_BufHasText("CLOSED"))
+            {
+                HAL_Delay(500);   /* 等 busy 消退再查状态 */
+                /* 辅助确认：CIPSTATUS 最多查 2 次 STATUS:3；查不到不否决本次建连 */
+                for (uint8_t k = 0; k < 2; k++)
+                {
+                    Mqtt_BufClear();
+                    Mqtt_SendCmd("AT+CIPSTATUS");
+                    if (Mqtt_WaitText("STATUS:3", 3000) == 1) break;
+                    HAL_Delay(300);
+                }
+                break;
+            }
         }
         Mqtt_CmdWait("AT+CIPCLOSE", "OK", 2000);              /* 清残留连接后重试 */
         HAL_Delay(1500);
@@ -292,6 +307,8 @@ uint8_t Mqtt_Subscribe(void)
     pkt_len = Mqtt_BuildSubscribe(pkt, MQTT_TOPIC_DOWN, 0);
     if (Mqtt_TcpSendData(pkt, pkt_len) == 0) return 0;
 
+    /* 清掉上一包 CIPSEND 的 OK> 残留文本，再等 SUBACK 二进制下行，避免文本污染匹配 */
+    Mqtt_BufClear();
     /* 等 SUBACK：90 03 00 01 00（最后一字节 00 = 订阅认可） */
     uint8_t suback[] = { 0x90, 0x03, 0x00, 0x01, 0x00 };
     if (Mqtt_WaitBin(suback, sizeof(suback), 3000) == 0)

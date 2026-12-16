@@ -1,9 +1,9 @@
 # STM32 智能环境监测站（stm32-env-monitor）
 
-基于 **STM32F103C8T6 + HAL 库 + Keil MDK5** 的嵌入式温湿度监测项目：本地 OLED 实时显示温湿度，按键在主界面 / 极值 / 设置三页间切换；超限由 LED 与蜂鸣器提示；经串口上报电脑，并通过 **ESP8266 手写 MQTT 报文**上传云平台，支持云端下行命令控制 LED/蜂鸣器。
+基于 **STM32F103C8T6 + HAL 库 + Keil MDK5** 的嵌入式温湿度监测项目：本地 OLED 实时显示温湿度，按键在主界面 / 极值 / 设置三页间切换；超限由 LED 与蜂鸣器提示；经串口上报电脑，并通过 **ESP8266 手写 MQTT 报文**上传云平台；预留云端下行命令控制 LED/蜂鸣器（框架未启用）。
 
 > 方向：嵌入式 + 端侧 AI；主控 STM32F103C8T6，调试下载 ST-LINK（SWD）。
-> 当前状态：**显示 → 切页 → 报警 → 串口上报 → 二进制帧协议 → SHT30 真实温湿度 → ESP8266 联网 + MQTT 上云（云端订阅收到温湿度 JSON）已实物验收通过**；下行命令解析、心跳保活、断线自动重连代码已落地，待烧录复测；温度预留 NTC 热敏电阻 ADC 兜底。
+> 当前状态：**显示 → 切页 → 报警 → 串口上报 → 二进制帧协议 → SHT30 真实温湿度 → ESP8266 联网 + MQTT 上云（云端订阅收到温湿度 JSON）已实物验收通过**；下行命令解析、心跳保活、断线自动重连框架已落地但**暂未挂主循环**，待无线层稳定后真机回归；温度预留 NTC 热敏电阻 ADC 兜底。
 
 ## 一、项目背景（解决什么现实问题）
 
@@ -61,7 +61,7 @@ flowchart LR
 - [x] SHT30 数字温湿度：I2C1 地址 0x44，单次高重复性命令 0x2C06，CRC8（poly 0x31 / init 0xFF）校验，原始值线性换算温湿度；哈气数值上升、报警联动，已实物验收
 - [x] ESP8266 联网：USART2 PA2/PA3，AT 指令连 WiFi 热点拿 IP；裸 TCP 连 Broker 1883，已实物验收
 - [x] 手写 MQTT 3.1.1 报文：STM32 端自行组 CONNECT / SUBSCRIBE / PUBLISH 报文（不依赖模组 MQTT 固件命令），云端 MQTTX 订阅 `envmonitor/up` 收到温湿度 JSON，已实物验收
-- [ ] 下行命令 + 心跳保活 + 断线重连：`+IPD` 帧解析下行 PUBLISH 并回调本地动作，60s 周期 PINGREQ 心跳，检测 CLOSED 后自动重连；代码落地、0 Error 0 Warning，待烧录复测
+- [ ] 下行命令 + 心跳保活 + 断线重连：`+IPD` 帧解析下行 PUBLISH 并回调本地动作，60s 周期 PINGREQ 心跳，检测 CLOSED 后自动重连；代码落地、0 Error 0 Warning，**暂未挂主循环**，待无线层稳定后真机回归
 
 ## 三、硬件清单与接线
 
@@ -127,8 +127,8 @@ EnvMonitor/
 - **OLED 显存局部刷新**：换页时清屏整页重绘；同一页只覆盖变化的数字位，不清屏重画，消除擦画间隙造成的闪屏。
 - **模块化驱动**：LED / 按键 / OLED 各自独立 `.c/.h`，主循环只做调度，便于替换传感器和扩展功能。
 - **手写 MQTT 3.1.1 报文**：模组固件不含 MQTT 封装命令，STM32 端按协议自行拼二进制帧——固定头（报文类型+剩余长度）→ 报文标识/版本/标志/KeepAlive → ClientID 长度+ID；`CONNECT 0x10`、`SUBSCRIBE 0x82`、`PUBLISH 0x30`、`PINGREQ 0xC0`；报文含 `0x00` 必须按长度原样二进制发送，不能当 C 字符串用 `strlen`。
-- **TCP 透传 + 报文解耦**：AT 层只负责 `CIPSTART` 建 TCP、`CIPSEND=<长度>` 送二进制；MQTT 帧与 AT 应答分缓冲解析，`+IPD,<len>:<data>` 定位下行 PUBLISH，剥出主题与载荷后回调本地动作。
-- **心跳保活与断线重连**：每 60s 发一次 PINGREQ 维持会话；缓冲出现 `CLOSED` 判定离线，下一个上报周期自动 `CIPCLOSE` 清残留 → 重新建 TCP → 握手 → 订阅，恢复上云。
+- **TCP 透传 + 报文解耦**：AT 层只负责 `CIPSTART` 建 TCP、`CIPSEND=<长度>` 送二进制；MQTT 帧与 AT 应答分缓冲解析，`+IPD,<len>:<data>` 定位下行 PUBLISH，剥出主题与载荷后回调本地动作（下行解析框架已写，暂未启用）。
+- **心跳保活与断线重连（框架已写，暂未启用）**：设计为每 60s 发一次 PINGREQ 维持会话；缓冲出现 `CLOSED` 判定离线，重连时 `CIPCLOSE` 清残留 → 重新建 TCP → 握手 → 订阅。重新启用前需加"WiFi 就绪"门控与重试退避，避免未就绪时密集轰炸模组。
 
 ## 七、踩坑记录（现象 → 原因 → 解决）
 
@@ -142,8 +142,10 @@ EnvMonitor/
 | 下载报 error 56 找不到 axf | 编译存在 Error，链接中断未生成固件 | 先在 Build Output 消灭编译 Error，链接成功才会生成 `.axf` |
 | SHT30 读数固定、湿度异常偏低 | SCL/SDA 接反，I2C 处于半通信状态 | 核对 SCL→PB8、SDA→PB9，纠正后读数随环境实时变化 |
 | 网页 MQTTX 一直 Reconnecting | 网页客户端只能走 WebSocket，不能直连裸 TCP 1883；HTTPS 页面只允许加密 `wss://` | 协议选 `wss://broker.emqx.io:8084/mqtt`；裸 TCP 1883 留给 STM32 端 |
-| 误判「连接成功」实际未连上 | 老固件默认 ATE1 命令回显，回显行里含 `CONNECT` 子串被 `strstr` 假阳性命中 | 发 `ATE0` 关回显；以 `STATUS:3` / CONNACK 二进制应答作为唯一判据 |
-| CIPSTART/CIPSEND 回 busy、link invalid | WiFi 刚 GOT IP 网络栈未就绪，命令连发被打断；或上次 TCP 残留未关 | JoinWiFi 后延时 800ms、命令间留延时；CIPSTART 前先发 `AT+CIPCLOSE` 清残留，失败重试 |
+| 误判「连接成功」实际未连上 | 老固件默认 ATE1 命令回显，回显行里含 `CONNECT` 子串被 `strstr` 假阳性命中 | 发 `ATE0` 关回显；握手以 CONNACK 二进制应答为准 |
+| TCP 已建成却被判建连失败 | 模组 busy 时 CIPSTATUS 未回 `STATUS:3`，旧逻辑把 `STATUS:3` 当唯一判据而误否决 | 判据改为「收到 CONNECT 且无 ERROR/FAIL/CLOSED」为准，`STATUS:3` 仅辅助确认；CIPSTATUS 重试 2 次并留 busy 消退时间 |
+| CIPSTART/CIPSEND 回 busy、link invalid | WiFi 刚 GOT IP 网络栈未就绪，命令连发被打断；或上次 TCP 残留未关 | AT 命令串行执行（官方），必须等上一条应答；JoinWiFi 后延时 800ms、命令间留延时；CIPSTART 前先发 `AT+CIPCLOSE` 清残留，失败重试 |
+| SUBSCRIBE 后无 SUBACK、后续发布也失败 | 老固件回 `>` 后 UART 缓冲未就绪，立刻灌二进制易丢首字节；上一包 `OK >` 残留文本污染 SUBACK 二进制匹配 | `>` 后留约 10ms 再发二进制；等 SUBACK 前先清接收缓冲；以 `Recv N bytes` + `SEND OK` 判断协议栈是否发出 |
 | 裸接模组 + CH340 3.3V 供电掉线 | 模组发射峰值电流不足 | 底板 VCC 接 5V、共地；STM32 板只靠 ST-LINK 供电时板上 5V 脚可能没电，需板载 USB 供 5V |
 
 ## 八、I2C 关键约定（速记）
@@ -160,6 +162,6 @@ EnvMonitor/
 
 ## 十、后续规划
 
-- 下行命令、心跳保活、断线重连上板复测；
+- 先稳定无线层（join WiFi 稳定拿 IP、模组不 busy/不回应答）；再给重连加就绪门控与退避，重新挂回主循环，完成下行命令 / 心跳保活 / 断线重连上板复测；
 - NTC ADC 温度采集与均值滤波，作为温度兜底/对比方案；
 - 端侧 AI 方向预留：在 MCU 侧做阈值自学习 / 异常温湿度识别。

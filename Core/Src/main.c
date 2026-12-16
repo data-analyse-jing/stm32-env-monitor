@@ -334,20 +334,13 @@ int main(void)
     uint16_t tx_len = Protocol_PackTempHumi(tx_buf, temp, humi);
     HAL_UART_Transmit(&huart1, tx_buf, tx_len, HAL_MAX_DELAY);
 
-    /* 6.5) MQTT 调度：每轮解析下行帧、周期心跳、检测断线 */
-    Mqtt_Task();
-
-    /* 周期上报：每 5 轮（约 2.5s）发布一次温湿度 JSON 到 envmonitor/up */
+    /* 6.5) 周期上报：每 5 轮（约 2.5s）发布一次温湿度 JSON 到 envmonitor/up。
+     * 注：心跳保活 / 下行解析 / 断线自动重连代码已在 mqtt.c 落地，但真机回归前暂不挂进主循环；
+     * 避免 WiFi 未就绪时密集重连轰炸模组（依据见 docs 项目梳理「改动决策台账」）。 */
     static uint8_t pub_cnt = 0;
     if (++pub_cnt >= 5)
     {
         pub_cnt = 0;
-        /* 离线先自动重连（重连后重新握手 + 订阅） */
-        if (!Mqtt_IsConnected())
-        {
-            if (Mqtt_Reconnect()) printf("[MQTT] reconnect OK\r\n");
-            else                   printf("[MQTT] reconnect FAIL\r\n");
-        }
         char json[96];
         snprintf(json, sizeof(json), "{\"temp\":%.1f,\"humi\":%.1f}", temp, humi);
         if (Mqtt_Publish(json))
