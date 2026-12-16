@@ -246,8 +246,8 @@ int main(void)
     {
       printf("[ESP] join WiFi OK\r\n");
 
-      /* WiFi 刚拿到 IP，模组内部网络栈还在初始化；留 800ms 避开 busy 抢跑 */
-      HAL_Delay(800);
+      /* WiFi 刚拿到 IP，模组内部网络栈（路由/ARP）还在初始化；留 1500ms 避开栈未就绪导致的 CIPSTART ERROR */
+      HAL_Delay(1500);
 
       /* WiFi 已连通：连接 MQTT Broker 并订阅下行主题 */
       if (Mqtt_Connect())

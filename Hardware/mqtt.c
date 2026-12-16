@@ -58,6 +58,25 @@ static uint8_t Mqtt_BufHasBin(const uint8_t *pat, uint16_t patlen)
     return 0;
 }
 
+/* 临时诊断：打印缓冲长度与内容（可打印字符原样、控制字节显示 \xHH），并标记 busy/ERROR/CLOSED 命中。定位后删除。 */
+static void Mqtt_DumpRx(const char *tag)
+{
+    uint16_t n = mqtt_rx_len;
+    printf("[MQTT] %s rx_len=%u\r\n", tag, n);
+    if (n > 64) n = 64;
+    printf("[MQTT] rx: ");
+    for (uint16_t i = 0; i < n; i++)
+    {
+        uint8_t c = mqtt_rx_buf[i];
+        if (c >= 0x20 && c <= 0x7E) printf("%c", c);
+        else printf("\\x%02X", c);
+    }
+    printf("\r\n");
+    printf("[MQTT] hit: busy=%d ERROR=%d CLOSED=%d CONNECT=%d\r\n",
+           Mqtt_BufHasText("busy"), Mqtt_BufHasText("ERROR"),
+           Mqtt_BufHasText("CLOSED"), Mqtt_BufHasText("CONNECT"));
+}
+
 /* 等待文本应答：timeout_ms 内出现 expect 判成功；出现 ERROR/FAIL/CLOSED 判失败；超时判失败。
  * 返回：1=等到期望应答；0=失败或超时
  */
@@ -179,6 +198,7 @@ static uint8_t Mqtt_TcpSendData(const uint8_t *data, uint16_t len)
     Mqtt_SendCmd(cmd);
     if (Mqtt_WaitText(">", 3000) == 0)
     {
+        Mqtt_DumpRx("WAIT_GT_FAIL");   /* 临时诊断：抓 CIPSEND 提示符未到达现场，定位后删除 */
         printf("[MQTT] wait '>' FAIL (len=%d)\r\n", len);
         return 0;
     }
@@ -195,6 +215,7 @@ static uint8_t Mqtt_TcpSendData(const uint8_t *data, uint16_t len)
     /* 3) 等发送完成应答 SEND OK */
     if (Mqtt_WaitText("SEND OK", 5000) == 0)
     {
+        Mqtt_DumpRx("SENDOK_FAIL");   /* 临时诊断：抓协议栈未发送现场，定位后删除 */
         printf("[MQTT] SEND OK FAIL\r\n");
         return 0;
     }
@@ -246,11 +267,15 @@ uint8_t Mqtt_Connect(void)
      * 依据（ESP-AT 官方行为）：AT 命令串行执行，连发会回 busy P...；CIPSTART 成功回 CONNECT+OK，
      * 失败回 ERROR/CLOSED，已存在回 ALREADY CONNECTED。故以「收到 CONNECT 且无 ERROR/FAIL/CLOSED」
      * 为建连判据，STATUS:3 仅作辅助确认、查不到不否决。 */
-    snprintf(cmd, sizeof(cmd), "AT+CIPSTART=\"TCP\",\"%s\",%d", MQTT_HOST_IP, MQTT_PORT);
+    /* 两个备用 IP 轮换：第一 IP 路由偶发不通时，重试换第二 IP（公开 broker 多 A 记录，单 IP 不可达属常见现象） */
+    static const char *broker_ip[] = { MQTT_HOST_IP, MQTT_HOST_IP2 };
     /* 失败退避递增（ms）：busy/无线抖动后给模组与协议栈恢复时间；取值为工程经验值，可按实测调整 */
     static const uint16_t backoff_ms[] = { 1500, 2500, 3500 };
     for (retry = 0; retry < 3; retry++)
     {
+        const char *ip = broker_ip[retry % 2];
+        snprintf(cmd, sizeof(cmd), "AT+CIPSTART=\"TCP\",\"%s\",%d", ip, MQTT_PORT);
+
         /* 建连前先探活：AT 等 OK，确认模组不在 busy 再发 CIPSTART（AT 命令线性处理，busy 不响应新命令） */
         Mqtt_CmdWait("AT", "OK", 1000);
 
@@ -263,15 +288,18 @@ uint8_t Mqtt_Connect(void)
                 !Mqtt_BufHasText("CLOSED"))
             {
                 HAL_Delay(500);   /* 等 busy 消退再查状态 */
-                /* 辅助确认：CIPSTATUS 最多查 2 次 STATUS:3；查不到不否决本次建连 */
+                /* 权威确认：官方状态码仅 STATUS:3 = 已建 TCP/SSL 传输；重试 2 次，
+                 * 仍非 STATUS:3 则否决本次建连（避免无连接被误判成有连接，导致 CIPSEND 报 link is not valid） */
+                uint8_t established = 0;
                 for (uint8_t k = 0; k < 2; k++)
                 {
                     Mqtt_BufClear();
                     Mqtt_SendCmd("AT+CIPSTATUS");
-                    if (Mqtt_WaitText("STATUS:3", 3000) == 1) break;
+                    if (Mqtt_WaitText("STATUS:3", 3000) == 1) { established = 1; break; }
                     HAL_Delay(300);
                 }
-                break;
+                if (established) break;
+                Mqtt_DumpRx("NOT_ESTABLISHED");   /* 临时诊断：CONNECT 命中但 CIPSTATUS 非 STATUS:3，定位后删除 */
             }
         }
         Mqtt_CmdWait("AT+CIPCLOSE", "OK", 2000);              /* 清残留连接后重试 */
@@ -279,6 +307,7 @@ uint8_t Mqtt_Connect(void)
     }
     if (retry == 3)
     {
+        Mqtt_DumpRx("TCP_CONNECT_FAIL");   /* 临时诊断：抓失败现场缓冲，定位后删除 */
         printf("[MQTT] TCP CONNECT FAIL\r\n");
         return 0;
     }
@@ -292,6 +321,7 @@ uint8_t Mqtt_Connect(void)
     uint8_t connack[] = { 0x20, 0x02, 0x00, 0x00 };
     if (Mqtt_WaitBin(connack, sizeof(connack), 5000) == 0)
     {
+        Mqtt_DumpRx("CONNACK_FAIL");   /* 临时诊断：抓握手应答未到达现场，定位后删除 */
         printf("[MQTT] CONNACK FAIL\r\n");
         mqtt_connected = 0;
         return 0;

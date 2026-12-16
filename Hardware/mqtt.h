@@ -5,7 +5,8 @@
 
 /* ====================== MQTT Broker 参数（EMQX 公共调试） ====================== */
 #define MQTT_HOST        "broker.emqx.io"   /* Broker 域名（备用），TCP 1883 端口 */
-#define MQTT_HOST_IP     "44.232.241.40"    /* Broker IP 直连（绕开 DNS 解析不确定性） */
+#define MQTT_HOST_IP     "44.232.241.40"    /* Broker IP 直连（绕开 DNS 解析不确定性），第一备用 */
+#define MQTT_HOST_IP2    "34.243.217.54"    /* Broker 第二备用 IP，第一 IP 路由偶发不通时轮换 */
 #define MQTT_PORT        1883               /* MQTT over TCP 端口 */
 #define MQTT_CLIENT_ID   "stm32-env-05818d"  /* 设备唯一标识（模组 MAC 后 6 位），不能与他人重复 */
 #define MQTT_TOPIC_UP    "envmonitor/up"     /* 设备上报主题：温湿度从这里发出去 */
