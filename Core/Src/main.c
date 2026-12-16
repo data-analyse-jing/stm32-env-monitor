@@ -341,15 +341,20 @@ int main(void)
     if (++pub_cnt >= 5)
     {
         pub_cnt = 0;
-        char json[96];
-        snprintf(json, sizeof(json), "{\"temp\":%.1f,\"humi\":%.1f}", temp, humi);
-        if (Mqtt_Publish(json))
+        /* 链路未就绪（未握手成功）则跳过本轮发布：不在坏链路上持续发 CIPSEND 轰炸模组，
+         * 避免把 AT 状态机顶进 busy（依据：ESP-AT 命令线性处理，busy 时不响应新命令）。 */
+        if (Mqtt_IsConnected())
         {
-            printf("[MQTT] publish OK: %s\r\n", json);
-        }
-        else
-        {
-            printf("[MQTT] publish FAIL\r\n");
+            char json[96];
+            snprintf(json, sizeof(json), "{\"temp\":%.1f,\"humi\":%.1f}", temp, humi);
+            if (Mqtt_Publish(json))
+            {
+                printf("[MQTT] publish OK: %s\r\n", json);
+            }
+            else
+            {
+                printf("[MQTT] publish FAIL\r\n");
+            }
         }
     }
 

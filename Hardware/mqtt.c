@@ -247,9 +247,13 @@ uint8_t Mqtt_Connect(void)
      * 失败回 ERROR/CLOSED，已存在回 ALREADY CONNECTED。故以「收到 CONNECT 且无 ERROR/FAIL/CLOSED」
      * 为建连判据，STATUS:3 仅作辅助确认、查不到不否决。 */
     snprintf(cmd, sizeof(cmd), "AT+CIPSTART=\"TCP\",\"%s\",%d", MQTT_HOST_IP, MQTT_PORT);
+    /* 失败退避递增（ms）：busy/无线抖动后给模组与协议栈恢复时间；取值为工程经验值，可按实测调整 */
+    static const uint16_t backoff_ms[] = { 1500, 2500, 3500 };
     for (retry = 0; retry < 3; retry++)
     {
-        HAL_Delay(300);
+        /* 建连前先探活：AT 等 OK，确认模组不在 busy 再发 CIPSTART（AT 命令线性处理，busy 不响应新命令） */
+        Mqtt_CmdWait("AT", "OK", 1000);
+
         Mqtt_BufClear();
         Mqtt_SendCmd(cmd);
         if (Mqtt_WaitText("CONNECT", 5000) == 1)
@@ -271,7 +275,7 @@ uint8_t Mqtt_Connect(void)
             }
         }
         Mqtt_CmdWait("AT+CIPCLOSE", "OK", 2000);              /* 清残留连接后重试 */
-        HAL_Delay(1500);
+        HAL_Delay(backoff_ms[retry]);
     }
     if (retry == 3)
     {
@@ -324,6 +328,9 @@ uint8_t Mqtt_Publish(const char *json)
 {
     uint8_t  pkt[MQTT_TX_PKT_SIZE];
     uint16_t pkt_len;
+
+    /* 未握手成功不发上行报文：避免链路坏时持续 CIPSEND 把模组顶进 busy */
+    if (!mqtt_connected) return 0;
 
     /* 组并发 PUBLISH 报文（上报主题 + JSON 载荷，QoS0 无需 PUBACK） */
     pkt_len = Mqtt_BuildPublish(pkt, MQTT_TOPIC_UP, json);
