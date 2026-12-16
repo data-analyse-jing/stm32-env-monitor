@@ -620,6 +620,11 @@
               <FileType>1</FileType>
               <FilePath>..\Hardware\sht30.c</FilePath>
             </File>
+            <File>
+              <FileName>esp8266.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\Hardware\esp8266.c</FilePath>
+            </File>
           </Files>
         </Group>
         <Group>

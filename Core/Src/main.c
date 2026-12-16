@@ -27,6 +27,7 @@
 #include "beep.h"
 #include "protocol.h"
 #include "sht30.h"
+#include "esp8266.h"
 #include <stdio.h>
 /* USER CODE END Includes */
 
@@ -62,10 +63,12 @@ static uint8_t ui_redraw = 1;          /* 1=整页重绘；0=只局部刷新数�
 I2C_HandleTypeDef hi2c1;
 
 UART_HandleTypeDef huart1;
+UART_HandleTypeDef huart2;
 
 /* USER CODE BEGIN PV */
 static uint8_t alarm_flag = 0;   /* 0=正常，1=报警中，上电先正常 */
-static uint8_t rx_byte = 0;                    /* 单次中断收到的一个字节 */
+static uint8_t rx_byte = 0;                    /* USART1 单次中断收到的一个字节 */
+static uint8_t rx2_byte = 0;                   /* USART2 单次中断收到的一个字节（ESP8266） */
 static ProtoFrame_t rx_frame;                   /* 解析完成的一帧 */
 static volatile uint8_t rx_frame_ready = 0;    /* 1=中断收到完整一帧，待主循环处理 */
 /* USER CODE END PV */
@@ -75,6 +78,7 @@ void SystemClock_Config(void);
 static void MX_GPIO_Init(void);
 static void MX_I2C1_Init(void);
 static void MX_USART1_UART_Init(void);
+static void MX_USART2_UART_Init(void);
 /* USER CODE BEGIN PFP */
 
 /* USER CODE END PFP */
@@ -165,6 +169,7 @@ int main(void)
   MX_GPIO_Init();
   MX_I2C1_Init();
   MX_USART1_UART_Init();
+  MX_USART2_UART_Init();
   /* USER CODE BEGIN 2 */
   OLED_Init();
   OLED_ShowString(1, 1, "Env Monitor");
@@ -195,6 +200,27 @@ int main(void)
 
   /* 启动 USART1 中断接收：来一个字节就进一次接收回调 */
   HAL_UART_Receive_IT(&huart1, &rx_byte, 1);
+
+  /* 启动 USART2 中断接收：对接 ESP8266（PA2=TX, PA3=RX） */
+  HAL_UART_Receive_IT(&huart2, &rx2_byte, 1);
+
+  /* ESP8266 联网：探活 → 设 Station → 连 WiFi（调试阶段阻塞等待，结果经 USART1 打印） */
+  if (ESP_Init())
+  {
+    printf("[ESP] init OK\r\n");
+    if (ESP_JoinWiFi(ESP_WIFI_SSID, ESP_WIFI_PWD))
+    {
+      printf("[ESP] join WiFi OK\r\n");
+    }
+    else
+    {
+      printf("[ESP] join WiFi FAIL\r\n");
+    }
+  }
+  else
+  {
+    printf("[ESP] init FAIL\r\n");
+  }
   /* USER CODE END 2 */
 
   /* Infinite loop */
@@ -370,6 +396,39 @@ static void MX_USART1_UART_Init(void)
 }
 
 /**
+  * @brief USART2 Initialization Function（对接 ESP8266：PA2=TX, PA3=RX）
+  * @param None
+  * @retval None
+  */
+static void MX_USART2_UART_Init(void)
+{
+
+  /* USER CODE BEGIN USART2_Init 0 */
+
+  /* USER CODE END USART2_Init 0 */
+
+  /* USER CODE BEGIN USART2_Init 1 */
+
+  /* USER CODE END USART2_Init 1 */
+  huart2.Instance = USART2;
+  huart2.Init.BaudRate = 115200;
+  huart2.Init.WordLength = UART_WORDLENGTH_8B;
+  huart2.Init.StopBits = UART_STOPBITS_1;
+  huart2.Init.Parity = UART_PARITY_NONE;
+  huart2.Init.Mode = UART_MODE_TX_RX;
+  huart2.Init.HwFlowCtl = UART_HWCONTROL_NONE;
+  huart2.Init.OverSampling = UART_OVERSAMPLING_16;
+  if (HAL_UART_Init(&huart2) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  /* USER CODE BEGIN USART2_Init 2 */
+
+  /* USER CODE END USART2_Init 2 */
+
+}
+
+/**
   * @brief GPIO Initialization Function
   * @param None
   * @retval None
@@ -433,6 +492,12 @@ void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
         }
         /* 校验失败（BAD_SUM）：当前先忽略，可在此累加错误计数 */
         HAL_UART_Receive_IT(&huart1, &rx_byte, 1);  /* 重新挂接收，准备下一字节 */
+    }
+    else if (huart->Instance == USART2)
+    {
+        /* ESP8266 回上来的字节：交给驱动缓存，再重新挂接收 */
+        ESP_OnRxByte(rx2_byte);
+        HAL_UART_Receive_IT(&huart2, &rx2_byte, 1);
     }
 }
 /* USER CODE END 4 */
