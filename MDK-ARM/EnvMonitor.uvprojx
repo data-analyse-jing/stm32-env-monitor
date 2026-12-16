@@ -625,6 +625,11 @@
               <FileType>1</FileType>
               <FilePath>..\Hardware\esp8266.c</FilePath>
             </File>
+            <File>
+              <FileName>mqtt.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\Hardware\mqtt.c</FilePath>
+            </File>
           </Files>
         </Group>
         <Group>

@@ -28,6 +28,7 @@
 #include "protocol.h"
 #include "sht30.h"
 #include "esp8266.h"
+#include "mqtt.h"
 #include <stdio.h>
 /* USER CODE END Includes */
 
@@ -211,6 +212,27 @@ int main(void)
     if (ESP_JoinWiFi(ESP_WIFI_SSID, ESP_WIFI_PWD))
     {
       printf("[ESP] join WiFi OK\r\n");
+
+      /* WiFi 刚拿到 IP，模组内部网络栈还在初始化；留 800ms 避开 busy 抢跑 */
+      HAL_Delay(800);
+
+      /* WiFi 已连通：连接 MQTT Broker 并订阅下行主题 */
+      if (Mqtt_Connect())
+      {
+        printf("[MQTT] connect OK\r\n");
+        if (Mqtt_Subscribe())
+        {
+          printf("[MQTT] subscribe OK\r\n");
+        }
+        else
+        {
+          printf("[MQTT] subscribe FAIL\r\n");
+        }
+      }
+      else
+      {
+        printf("[MQTT] connect FAIL\r\n");
+      }
     }
     else
     {
@@ -278,6 +300,23 @@ int main(void)
     uint8_t tx_buf[16];
     uint16_t tx_len = Protocol_PackTempHumi(tx_buf, temp, humi);
     HAL_UART_Transmit(&huart1, tx_buf, tx_len, HAL_MAX_DELAY);
+
+    /* 6.5) 周期 MQTT 上报：每 5 个循环（约 2.5s）发布一次温湿度 JSON 到 envmonitor/up */
+    static uint8_t pub_cnt = 0;
+    if (++pub_cnt >= 5)
+    {
+        pub_cnt = 0;
+        char json[96];
+        snprintf(json, sizeof(json), "{\"temp\":%.1f,\"humi\":%.1f}", temp, humi);
+        if (Mqtt_Publish(json))
+        {
+            printf("[MQTT] publish OK: %s\r\n", json);
+        }
+        else
+        {
+            printf("[MQTT] publish FAIL\r\n");
+        }
+    }
 
     /* 7) 处理中断收到的下行命令帧（中断只置标志，这里才做解析后的动作） */
     if (rx_frame_ready)
@@ -495,8 +534,9 @@ void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
     }
     else if (huart->Instance == USART2)
     {
-        /* ESP8266 回上来的字节：交给驱动缓存，再重新挂接收 */
+        /* ESP8266 回上来的字节：同时喂给 ESP 驱动和 MQTT 驱动缓存，再重新挂接收 */
         ESP_OnRxByte(rx2_byte);
+        Mqtt_OnRxByte(rx2_byte);
         HAL_UART_Receive_IT(&huart2, &rx2_byte, 1);
     }
 }

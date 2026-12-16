@@ -88,22 +88,25 @@ uint8_t ESP_Init(void)
 uint8_t ESP_JoinWiFi(const char *ssid, const char *pwd)
 {
     char cmd[ESP_RX_BUF_SIZE];
+    uint8_t retry;
 
     /* 拼连网命令：AT+CWJAP="<ssid>","<pwd>" */
     snprintf(cmd, sizeof(cmd), "AT+CWJAP=\"%s\",\"%s\"", ssid, pwd);
 
-    ESP_BufClear();
-    ESP_SendCmd(cmd);
-
-    /* 连路由要做握手 + DHCP 拿 IP，耗时数秒到十几秒，给 15 秒超时。
-     * 成功标志：模组回 "WIFI GOT IP"；失败会回 ERROR / FAIL。
-     */
-    if (ESP_WaitResp("GOT IP", 15000) == 0)
+    /* CWJAP 最多重试 3 次：开机抢跑 / 信号波动时单次关联可能失败，失败间隔 2 秒再试。
+     * 每次等 "WIFI GOT IP"，15 秒超时；模组回 ERROR/FAIL 会立即判失败。 */
+    for (retry = 0; retry < 3; retry++)
     {
-        return 0;
+        ESP_BufClear();
+        ESP_SendCmd(cmd);
+        if (ESP_WaitResp("GOT IP", 15000) == 1)
+        {
+            return 1;
+        }
+        HAL_Delay(2000);
     }
 
-    return 1;
+    return 0;
 }
 
 void ESP_OnRxByte(uint8_t b)

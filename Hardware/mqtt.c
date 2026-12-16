@@ -1,0 +1,317 @@
+#include "mqtt.h"
+#include <string.h>
+#include <stdio.h>
+
+/* main.c 中定义的 USART2 句柄：与 ESP8266 共用同一条串口链路（PA2=TX, PA3=RX） */
+extern UART_HandleTypeDef huart2;
+
+/* ====================== 接收缓冲 ====================== */
+/* 存模组回上来的原始字节（含 0x00）。二进制应答（CONNACK/SUBACK）按字节比对，
+ * 文本应答（OK / CONNECT / SEND OK）在缓冲前段的 ASCII 提示里找。 */
+#define MQTT_RX_BUF_SIZE   512
+static uint8_t  mqtt_rx_buf[MQTT_RX_BUF_SIZE];
+static volatile uint16_t mqtt_rx_len = 0;
+
+/* 发送报文临时缓冲：CONNECT/SUBSCRIBE/PUBLISH 组好的字节先放这里再发出 */
+#define MQTT_TX_PKT_SIZE   256
+
+/* ====================== 底层收发辅助 ====================== */
+
+/* 清空接收缓冲（发新命令前调用，避免上一条旧应答干扰判断） */
+static void Mqtt_BufClear(void)
+{
+    mqtt_rx_len = 0;
+}
+
+/* 阻塞发送一串文本（不含结尾换行），超时 100ms */
+static void Mqtt_SendStr(const char *s)
+{
+    HAL_UART_Transmit(&huart2, (uint8_t *)s, (uint16_t)strlen(s), 100);
+}
+
+/* 发送一条 AT 命令：命令体 + 回车换行（CRLF = 0x0D 0x0A） */
+static void Mqtt_SendCmd(const char *cmd)
+{
+    Mqtt_SendStr(cmd);
+    Mqtt_SendStr("\r\n");
+}
+
+/* 判断缓冲里是否出现指定文本子串（如 "OK"、"CONNECT"、"SEND OK"） */
+static uint8_t Mqtt_BufHasText(const char *sub)
+{
+    return (strstr((const char *)mqtt_rx_buf, sub) != NULL) ? 1 : 0;
+}
+
+/* 判断缓冲里是否出现指定二进制字节串（用于 CONNACK / SUBACK） */
+static uint8_t Mqtt_BufHasBin(const uint8_t *pat, uint16_t patlen)
+{
+    if (patlen == 0) return 1;
+    if (mqtt_rx_len < patlen) return 0;
+    for (uint16_t i = 0; i <= (uint16_t)(mqtt_rx_len - patlen); i++)
+    {
+        if (memcmp(&mqtt_rx_buf[i], pat, patlen) == 0) return 1;
+    }
+    return 0;
+}
+
+/* 等待文本应答：timeout_ms 内出现 expect 判成功；出现 ERROR/FAIL/CLOSED 判失败；超时判失败。
+ * 返回：1=等到期望应答；0=失败或超时
+ */
+static uint8_t Mqtt_WaitText(const char *expect, uint32_t timeout_ms)
+{
+    uint32_t t0 = HAL_GetTick();
+    while ((HAL_GetTick() - t0) < timeout_ms)
+    {
+        if (Mqtt_BufHasText(expect)) return 1;
+        if (Mqtt_BufHasText("ERROR") || Mqtt_BufHasText("FAIL") || Mqtt_BufHasText("CLOSED")) return 0;
+    }
+    return 0;
+}
+
+/* 统一封装：避让延时 → 清缓冲 → 发命令 → 等待指定应答。
+ * 返回：1=等到 expect；0=超时/ERROR/FAIL/CLOSED */
+static uint8_t Mqtt_CmdWait(const char *cmd, const char *expect, uint32_t timeout_ms)
+{
+    HAL_Delay(300);                 /* 避让 busy：模组刚联网协议栈忙，命令间隔留足 */
+    Mqtt_BufClear();
+    Mqtt_SendCmd(cmd);
+    return Mqtt_WaitText(expect, timeout_ms);
+}
+
+/* 等待二进制应答：timeout_ms 内匹配到 pat 判成功；出现 FAIL/CLOSED 判失败；超时判失败 */
+static uint8_t Mqtt_WaitBin(const uint8_t *pat, uint16_t patlen, uint32_t timeout_ms)
+{
+    uint32_t t0 = HAL_GetTick();
+    while ((HAL_GetTick() - t0) < timeout_ms)
+    {
+        if (Mqtt_BufHasBin(pat, patlen)) return 1;
+        if (Mqtt_BufHasText("FAIL") || Mqtt_BufHasText("CLOSED")) return 0;
+    }
+    return 0;
+}
+
+/* ====================== MQTT 报文组包辅助 ====================== */
+
+/* 把 16 位整数按大端（高字节在前）写入 p 指向的两字节 */
+static void PutU16BE(uint8_t *p, uint16_t v)
+{
+    p[0] = (uint8_t)((v >> 8) & 0xFF);
+    p[1] = (uint8_t)(v & 0xFF);
+}
+
+/* 组 CONNECT 报文，返回报文总字节数。
+ * 结构：固定头 | 可变头(协议名 MQTT + 级别 4 + 标志 CleanSession + KeepAlive 60s) | 载荷(ClientID)
+ */
+static uint16_t Mqtt_BuildConnect(uint8_t *pkt)
+{
+    const char  *cid     = MQTT_CLIENT_ID;
+    uint16_t     cid_len = (uint16_t)strlen(cid);
+    uint16_t     idx     = 0;
+
+    /* 可变头 10 字节：00 04 "MQTT" | 04(级别3.1.1) | 02(CleanSession) | 00 3C(心跳60s) */
+    uint8_t var_hdr[] = {
+        0x00, 0x04, 'M', 'Q', 'T', 'T', 0x04, 0x02, 0x00, 0x3C
+    };
+    uint16_t var_len = sizeof(var_hdr);
+    uint16_t remain  = var_len + 2 + cid_len;   /* 剩余长度 = 可变头 + ClientID长度前缀(2B) + ID */
+
+    pkt[idx++] = 0x10;          /* 报文类型：CONNECT */
+    pkt[idx++] = (uint8_t)remain;
+    memcpy(&pkt[idx], var_hdr, var_len); idx += var_len;
+    PutU16BE(&pkt[idx], cid_len);        idx += 2;
+    memcpy(&pkt[idx], cid, cid_len);     idx += cid_len;
+    return idx;
+}
+
+/* 组 SUBSCRIBE 报文，返回报文总字节数。
+ * 结构：固定头 | 报文ID(2B) | 主题长度(2B)+主题 | QoS
+ */
+static uint16_t Mqtt_BuildSubscribe(uint8_t *pkt, const char *topic, uint8_t qos)
+{
+    uint16_t tlen   = (uint16_t)strlen(topic);
+    uint16_t remain = 2 + 2 + tlen + 1;        /* 报文ID + 主题长度前缀 + 主题 + QoS */
+    uint16_t idx    = 0;
+
+    pkt[idx++] = 0x82;                          /* 报文类型：SUBSCRIBE，QoS=1 */
+    pkt[idx++] = (uint8_t)remain;
+    PutU16BE(&pkt[idx], 0x0001); idx += 2;      /* 报文 ID（订阅报文标识，固定 1） */
+    PutU16BE(&pkt[idx], tlen);   idx += 2;
+    memcpy(&pkt[idx], topic, tlen); idx += tlen;
+    pkt[idx++] = qos;                           /* 订阅 QoS 等级 */
+    return idx;
+}
+
+/* 组 PUBLISH 报文，返回报文总字节数。
+ * 结构：固定头 | 主题长度(2B)+主题 | 载荷(JSON)；QoS0 无报文 ID */
+static uint16_t Mqtt_BuildPublish(uint8_t *pkt, const char *topic, const char *payload)
+{
+    uint16_t tlen   = (uint16_t)strlen(topic);
+    uint16_t plen    = (uint16_t)strlen(payload);
+    uint16_t remain  = 2 + tlen + plen;
+    uint16_t idx    = 0;
+
+    pkt[idx++] = 0x30;                          /* 报文类型：PUBLISH，QoS0 */
+    pkt[idx++] = (uint8_t)remain;
+    PutU16BE(&pkt[idx], tlen); idx += 2;
+    memcpy(&pkt[idx], topic, tlen); idx += tlen;
+    memcpy(&pkt[idx], payload, plen); idx += plen;
+    return idx;
+}
+
+/* ====================== TCP 发送（CIPSEND 两步） ====================== */
+
+/* 通过 CIPSEND 把 len 字节原始报文发给 Broker。
+ * 流程：AT+CIPSEND=<len> 等提示符 ">" → 紧接着发原始报文 → 等 "SEND OK"。
+ * 返回：1=发送成功；0=失败
+ */
+static uint8_t Mqtt_TcpSendData(const uint8_t *data, uint16_t len)
+{
+    char cmd[64];
+    HAL_StatusTypeDef st;
+
+    /* 1) 通知模组本次要发 len 字节 */
+    Mqtt_BufClear();
+    snprintf(cmd, sizeof(cmd), "AT+CIPSEND=%d", len);
+    Mqtt_SendCmd(cmd);
+    if (Mqtt_WaitText(">", 3000) == 0)
+    {
+        printf("[MQTT] wait '>' FAIL (len=%d)\r\n", len);
+        return 0;
+    }
+
+    /* 2) 出现 ">" 后紧接着发原始报文（不带 CRLF，二进制原样发出）；检查发送返回值 */
+    st = HAL_UART_Transmit(&huart2, (uint8_t *)data, len, 200);
+    if (st != HAL_OK)
+    {
+        printf("[MQTT] TX ERR st=%d len=%d\r\n", st, len);
+        return 0;
+    }
+
+    /* 3) 等发送完成应答 SEND OK */
+    if (Mqtt_WaitText("SEND OK", 5000) == 0)
+    {
+        printf("[MQTT] SEND OK FAIL\r\n");
+        return 0;
+    }
+    return 1;
+}
+
+/* ====================== 对外接口 ====================== */
+
+uint8_t Mqtt_Connect(void)
+{
+    char     cmd[96];
+    uint8_t  pkt[MQTT_TX_PKT_SIZE];
+    uint16_t pkt_len;
+    uint8_t  retry;
+
+    /* 0) 探活：AT 等 OK，确认模组 AT 接口在线 */
+    if (Mqtt_CmdWait("AT", "OK", 1000) == 0)
+    {
+        printf("[MQTT] AT FAIL\r\n");
+        return 0;
+    }
+    HAL_Delay(100);
+
+    /* 0.1) 关闭命令回显（ATE0）：老固件默认回显命令，回显串含 "CONNECT" 等关键字，
+     * 会污染匹配造成假阳性；关掉后缓冲里只剩模组真实应答。 */
+    if (Mqtt_CmdWait("ATE0", "OK", 1000) == 0)
+    {
+        printf("[MQTT] ATE0 FAIL\r\n");
+        return 0;
+    }
+
+    /* 0.2) 清掉上次可能残留的 TCP 连接，避免 ALREADY CONNECTED */
+    Mqtt_CmdWait("AT+CIPCLOSE", "OK", 2000);
+    HAL_Delay(200);
+
+    /* 1) 切单连接模式（CIPMUX=0），重试 2 次 */
+    for (retry = 0; retry < 2; retry++)
+    {
+        if (Mqtt_CmdWait("AT+CIPMUX=0", "OK", 3000) == 1) break;
+        HAL_Delay(500);
+    }
+    if (retry == 2)
+    {
+        printf("[MQTT] CIPMUX FAIL\r\n");
+        return 0;
+    }
+
+    /* 2) IP 直连 Broker；以 CIPSTATUS 查到 STATUS:3 作为建连成功的唯一判据 */
+    snprintf(cmd, sizeof(cmd), "AT+CIPSTART=\"TCP\",\"%s\",%d", MQTT_HOST_IP, MQTT_PORT);
+    for (retry = 0; retry < 3; retry++)
+    {
+        HAL_Delay(300);
+        Mqtt_BufClear();
+        Mqtt_SendCmd(cmd);
+        if (Mqtt_WaitText("CONNECT", 5000) == 1)
+        {
+            HAL_Delay(300);
+            Mqtt_BufClear();
+            Mqtt_SendCmd("AT+CIPSTATUS");
+            if (Mqtt_WaitText("STATUS:3", 6000) == 1) break;   /* STATUS:3 = 已建 TCP 传输，超时放宽容纳 busy 慢响应 */
+        }
+        Mqtt_CmdWait("AT+CIPCLOSE", "OK", 2000);              /* 清残留连接后重试 */
+        HAL_Delay(1500);
+    }
+    if (retry == 3)
+    {
+        printf("[MQTT] TCP CONNECT FAIL\r\n");
+        return 0;
+    }
+    HAL_Delay(500);   /* 等 TCP 连接完全稳定，再发握手报文，避免空置/竞态 */
+
+    /* 3) 组并发 MQTT CONNECT 报文 */
+    pkt_len = Mqtt_BuildConnect(pkt);
+    if (Mqtt_TcpSendData(pkt, pkt_len) == 0) return 0;
+
+    /* 4) 等 CONNACK：20 02 00 00（最后一字节 00 = 连接被接受） */
+    uint8_t connack[] = { 0x20, 0x02, 0x00, 0x00 };
+    if (Mqtt_WaitBin(connack, sizeof(connack), 5000) == 0)
+    {
+        printf("[MQTT] CONNACK FAIL\r\n");
+        return 0;
+    }
+
+    return 1;
+}
+
+uint8_t Mqtt_Subscribe(void)
+{
+    uint8_t  pkt[MQTT_TX_PKT_SIZE];
+    uint16_t pkt_len;
+
+    /* 组并发 SUBSCRIBE 报文（订阅下行主题，QoS0） */
+    pkt_len = Mqtt_BuildSubscribe(pkt, MQTT_TOPIC_DOWN, 0);
+    if (Mqtt_TcpSendData(pkt, pkt_len) == 0) return 0;
+
+    /* 等 SUBACK：90 03 00 01 00（最后一字节 00 = 订阅认可） */
+    uint8_t suback[] = { 0x90, 0x03, 0x00, 0x01, 0x00 };
+    if (Mqtt_WaitBin(suback, sizeof(suback), 3000) == 0)
+    {
+        printf("[MQTT] SUBACK FAIL\r\n");
+        return 0;
+    }
+
+    return 1;
+}
+
+uint8_t Mqtt_Publish(const char *json)
+{
+    uint8_t  pkt[MQTT_TX_PKT_SIZE];
+    uint16_t pkt_len;
+
+    /* 组并发 PUBLISH 报文（上报主题 + JSON 载荷，QoS0 无需 PUBACK） */
+    pkt_len = Mqtt_BuildPublish(pkt, MQTT_TOPIC_UP, json);
+    return Mqtt_TcpSendData(pkt, pkt_len);
+}
+
+void Mqtt_OnRxByte(uint8_t b)
+{
+    /* 缓冲没满就追加；满了就不再塞，防止越界。
+     * 下行 +IPD 消息后续在这里解析，当前阶段先缓存。 */
+    if (mqtt_rx_len < (MQTT_RX_BUF_SIZE - 1))
+    {
+        mqtt_rx_buf[mqtt_rx_len++] = b;
+    }
+}
