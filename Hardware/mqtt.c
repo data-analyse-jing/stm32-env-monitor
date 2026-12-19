@@ -21,10 +21,13 @@ static uint32_t last_ping_tick = 0;            /* 最近一次发 PINGREQ 的时
 
 /* ====================== 底层收发辅助 ====================== */
 
-/* 清空接收缓冲（发新命令前调用，避免上一条旧应答干扰判断） */
+/* 清空接收缓冲（发新命令前调用，避免上一条旧应答干扰判断）。
+ * 必须同时清 buf[0]：Mqtt_BufHasText 用 strstr 按 '\0' 结尾搜索，
+ * 只清长度不清内容时，上一轮的 OK/ERROR/busy 会被当成本轮应答命中（实测 rx_len=0 却 busy=1）。 */
 static void Mqtt_BufClear(void)
 {
     mqtt_rx_len = 0;
+    mqtt_rx_buf[0] = 0;
 }
 
 /* 阻塞发送一串文本（不含结尾换行），超时 100ms */
@@ -58,25 +61,6 @@ static uint8_t Mqtt_BufHasBin(const uint8_t *pat, uint16_t patlen)
     return 0;
 }
 
-/* 临时诊断：打印缓冲长度与内容（可打印字符原样、控制字节显示 \xHH），并标记 busy/ERROR/CLOSED 命中。定位后删除。 */
-static void Mqtt_DumpRx(const char *tag)
-{
-    uint16_t n = mqtt_rx_len;
-    printf("[MQTT] %s rx_len=%u\r\n", tag, n);
-    if (n > 64) n = 64;
-    printf("[MQTT] rx: ");
-    for (uint16_t i = 0; i < n; i++)
-    {
-        uint8_t c = mqtt_rx_buf[i];
-        if (c >= 0x20 && c <= 0x7E) printf("%c", c);
-        else printf("\\x%02X", c);
-    }
-    printf("\r\n");
-    printf("[MQTT] hit: busy=%d ERROR=%d CLOSED=%d CONNECT=%d\r\n",
-           Mqtt_BufHasText("busy"), Mqtt_BufHasText("ERROR"),
-           Mqtt_BufHasText("CLOSED"), Mqtt_BufHasText("CONNECT"));
-}
-
 /* 等待文本应答：timeout_ms 内出现 expect 判成功；出现 ERROR/FAIL/CLOSED 判失败；超时判失败。
  * 返回：1=等到期望应答；0=失败或超时
  */
@@ -99,6 +83,19 @@ static uint8_t Mqtt_CmdWait(const char *cmd, const char *expect, uint32_t timeou
     Mqtt_BufClear();
     Mqtt_SendCmd(cmd);
     return Mqtt_WaitText(expect, timeout_ms);
+}
+
+/* 带重试的命令封装：模组 join WiFi 后有一小段 busy 窗口（实测 Mqtt_Connect 首条 AT / ATE0
+ * 单次 1s 会失败，而 ESP_Init 里 6 次重试的 AT 从未失败过），因此启动阶段关键命令都走这里。
+ * 依据（官方 FAQ）：AT 命令线性处理，前一条未处理完不响应新命令，只能退避重试。 */
+static uint8_t Mqtt_CmdRetry(const char *cmd, const char *expect, uint32_t timeout_ms, uint8_t times)
+{
+    for (uint8_t i = 0; i < times; i++)
+    {
+        if (Mqtt_CmdWait(cmd, expect, timeout_ms) == 1) return 1;
+        HAL_Delay(500);
+    }
+    return 0;
 }
 
 /* 等待二进制应答：timeout_ms 内匹配到 pat 判成功；出现 FAIL/CLOSED 判失败；超时判失败 */
@@ -198,7 +195,6 @@ static uint8_t Mqtt_TcpSendData(const uint8_t *data, uint16_t len)
     Mqtt_SendCmd(cmd);
     if (Mqtt_WaitText(">", 3000) == 0)
     {
-        Mqtt_DumpRx("WAIT_GT_FAIL");   /* 临时诊断：抓 CIPSEND 提示符未到达现场，定位后删除 */
         printf("[MQTT] wait '>' FAIL (len=%d)\r\n", len);
         return 0;
     }
@@ -215,7 +211,6 @@ static uint8_t Mqtt_TcpSendData(const uint8_t *data, uint16_t len)
     /* 3) 等发送完成应答 SEND OK */
     if (Mqtt_WaitText("SEND OK", 5000) == 0)
     {
-        Mqtt_DumpRx("SENDOK_FAIL");   /* 临时诊断：抓协议栈未发送现场，定位后删除 */
         printf("[MQTT] SEND OK FAIL\r\n");
         return 0;
     }
@@ -231,17 +226,18 @@ uint8_t Mqtt_Connect(void)
     uint16_t pkt_len;
     uint8_t  retry;
 
-    /* 0) 探活：AT 等 OK，确认模组 AT 接口在线 */
-    if (Mqtt_CmdWait("AT", "OK", 1000) == 0)
+    /* 0) 探活：AT 等 OK，确认模组 AT 接口在线。重试 6 次（与 ESP_Init 同规格）：
+     * 实测 join WiFi 刚结束后模组协议栈忙，单次 1s 探活会失败并直接放弃整轮连接。 */
+    if (Mqtt_CmdRetry("AT", "OK", 1000, 6) == 0)
     {
         printf("[MQTT] AT FAIL\r\n");
         return 0;
     }
     HAL_Delay(100);
 
-    /* 0.1) 关闭命令回显（ATE0）：老固件默认回显命令，回显串含 "CONNECT" 等关键字，
-     * 会污染匹配造成假阳性；关掉后缓冲里只剩模组真实应答。 */
-    if (Mqtt_CmdWait("ATE0", "OK", 1000) == 0)
+    /* 0.1) 关闭命令回显（ATE0）：老固件默认回显，回显串含 "CONNECT" 等关键字会污染匹配。
+     * 同样需要重试（实测出现 ATE0 FAIL 直接断掉整轮连接）。 */
+    if (Mqtt_CmdRetry("ATE0", "OK", 1000, 3) == 0)
     {
         printf("[MQTT] ATE0 FAIL\r\n");
         return 0;
@@ -251,63 +247,62 @@ uint8_t Mqtt_Connect(void)
     Mqtt_CmdWait("AT+CIPCLOSE", "OK", 2000);
     HAL_Delay(200);
 
-    /* 1) 切单连接模式（CIPMUX=0），重试 2 次 */
-    for (retry = 0; retry < 2; retry++)
-    {
-        if (Mqtt_CmdWait("AT+CIPMUX=0", "OK", 3000) == 1) break;
-        HAL_Delay(500);
-    }
-    if (retry == 2)
+    /* 1) 切单连接模式（CIPMUX=0），重试 3 次 */
+    if (Mqtt_CmdRetry("AT+CIPMUX=0", "OK", 3000, 3) == 0)
     {
         printf("[MQTT] CIPMUX FAIL\r\n");
         return 0;
     }
 
     /* 2) IP 直连 Broker。
-     * 依据（ESP-AT 官方行为）：AT 命令串行执行，连发会回 busy P...；CIPSTART 成功回 CONNECT+OK，
-     * 失败回 ERROR/CLOSED，已存在回 ALREADY CONNECTED。故以「收到 CONNECT 且无 ERROR/FAIL/CLOSED」
-     * 为建连判据，STATUS:3 仅作辅助确认、查不到不否决。 */
+     * 依据（ESP-AT 官方行为）：AT 命令串行执行，连发会回 busy P...；CIPSTART 成功回 CONNECT 后跟 OK，
+     * 失败回 ERROR/CLOSED，已存在回 ALREADY CONNECTED。建连判据 = 拿到 OK 终态 + CIPSTATUS 确认 STATUS:3
+     * （STATUS:3 是官方唯一「已建 TCP/SSL 传输」状态码，查不到即否决，避免无连接被误判）。 */
     /* 两个备用 IP 轮换：第一 IP 路由偶发不通时，重试换第二 IP（公开 broker 多 A 记录，单 IP 不可达属常见现象） */
     static const char *broker_ip[] = { MQTT_HOST_IP, MQTT_HOST_IP2 };
     /* 失败退避递增（ms）：busy/无线抖动后给模组与协议栈恢复时间；取值为工程经验值，可按实测调整 */
-    static const uint16_t backoff_ms[] = { 1500, 2500, 3500 };
-    for (retry = 0; retry < 3; retry++)
+    static const uint16_t backoff_ms[] = { 1500, 2500, 3500, 4500 };
+    for (retry = 0; retry < 4; retry++)
     {
         const char *ip = broker_ip[retry % 2];
         snprintf(cmd, sizeof(cmd), "AT+CIPSTART=\"TCP\",\"%s\",%d", ip, MQTT_PORT);
 
-        /* 建连前先探活：AT 等 OK，确认模组不在 busy 再发 CIPSTART（AT 命令线性处理，busy 不响应新命令） */
-        Mqtt_CmdWait("AT", "OK", 1000);
+        /* 建连前先探活：模组 busy 时连 AT 都回 busy，此时发 CIPSTART 必然作废还白占一次重试机会。
+         * 依据（官方 FAQ）：AT 命令线性处理，前一条没处理完不响应新命令。
+         * 实测：join WiFi 后前两次 CIPSTART 都撞 busy 失败、第三次才成功，故探活失败只退避、不消耗本轮 CIPSTART。 */
+        if (Mqtt_CmdWait("AT", "OK", 1000) == 0)
+        {
+            HAL_Delay(backoff_ms[retry]);
+            continue;
+        }
 
         Mqtt_BufClear();
         Mqtt_SendCmd(cmd);
-        if (Mqtt_WaitText("CONNECT", 5000) == 1)
+
+        /* 等 CIPSTART 走完自己的终态再判断。
+         * 依据（ESP-AT 官方应答序列）：CIPSTART 是阻塞命令，回 "CONNECT" 只代表「开始握手」，
+         *           真正建成会再回 "OK"；失败则回 CONNECT FAIL / CLOSED / ERROR。
+         * 旧逻辑只等 CONNECT、500ms 后就查 CIPSTATUS，实测拿到 STATUS:2（握手还没完成），
+         * 随后发 CIPCLOSE 把进行中的握手掐断，模组内部状态残留，导致下一轮 CIPSTART 直接回 ERROR。
+         * 因此此处等 OK（终态），拿不到终态才判失败。 */
+        uint8_t got_ok = Mqtt_WaitText("OK", 10000);
+        if (got_ok)
         {
-            /* 排除失败变种：CONNECT FAIL / ERROR / CLOSED */
-            if (!Mqtt_BufHasText("CONNECT FAIL") && !Mqtt_BufHasText("ERROR") &&
-                !Mqtt_BufHasText("CLOSED"))
+            /* 权威确认：官方状态码仅 STATUS:3 = 已建 TCP/SSL 传输；轮询 4 次（每次 400ms 间隔），
+             * 仍非 STATUS:3 才否决本次建连 */
+            uint8_t established = 0;
+            for (uint8_t k = 0; k < 4; k++)
             {
-                HAL_Delay(500);   /* 等 busy 消退再查状态 */
-                /* 权威确认：官方状态码仅 STATUS:3 = 已建 TCP/SSL 传输；重试 2 次，
-                 * 仍非 STATUS:3 则否决本次建连（避免无连接被误判成有连接，导致 CIPSEND 报 link is not valid） */
-                uint8_t established = 0;
-                for (uint8_t k = 0; k < 2; k++)
-                {
-                    Mqtt_BufClear();
-                    Mqtt_SendCmd("AT+CIPSTATUS");
-                    if (Mqtt_WaitText("STATUS:3", 3000) == 1) { established = 1; break; }
-                    HAL_Delay(300);
-                }
-                if (established) break;
-                Mqtt_DumpRx("NOT_ESTABLISHED");   /* 临时诊断：CONNECT 命中但 CIPSTATUS 非 STATUS:3，定位后删除 */
+                if (Mqtt_CmdWait("AT+CIPSTATUS", "STATUS:3", 2500) == 1) { established = 1; break; }
+                HAL_Delay(400);
             }
+            if (established) break;
         }
         Mqtt_CmdWait("AT+CIPCLOSE", "OK", 2000);              /* 清残留连接后重试 */
         HAL_Delay(backoff_ms[retry]);
     }
-    if (retry == 3)
+    if (retry == 4)
     {
-        Mqtt_DumpRx("TCP_CONNECT_FAIL");   /* 临时诊断：抓失败现场缓冲，定位后删除 */
         printf("[MQTT] TCP CONNECT FAIL\r\n");
         return 0;
     }
@@ -321,7 +316,6 @@ uint8_t Mqtt_Connect(void)
     uint8_t connack[] = { 0x20, 0x02, 0x00, 0x00 };
     if (Mqtt_WaitBin(connack, sizeof(connack), 5000) == 0)
     {
-        Mqtt_DumpRx("CONNACK_FAIL");   /* 临时诊断：抓握手应答未到达现场，定位后删除 */
         printf("[MQTT] CONNACK FAIL\r\n");
         mqtt_connected = 0;
         return 0;
@@ -364,16 +358,24 @@ uint8_t Mqtt_Publish(const char *json)
 
     /* 组并发 PUBLISH 报文（上报主题 + JSON 载荷，QoS0 无需 PUBACK） */
     pkt_len = Mqtt_BuildPublish(pkt, MQTT_TOPIC_UP, json);
+
+    /* 失败重试 1 次：实测运行中出现过单次 SEND OK FAIL（缓冲 busy s...）、下一周期又恢复，
+     * 说明是模组协议栈瞬时忙，不是链路断。理由：丢一条数据没必要，退避 300ms 再发一次即可。 */
+    if (Mqtt_TcpSendData(pkt, pkt_len) == 1) return 1;
+    HAL_Delay(300);
+    Mqtt_BufClear();
     return Mqtt_TcpSendData(pkt, pkt_len);
 }
 
 void Mqtt_OnRxByte(uint8_t b)
 {
-    /* 缓冲没满就追加；满了就不再塞，防止越界。
-     * 下行 +IPD 消息在 Mqtt_Task 里解析，中断只缓存。 */
+    /* 缓冲没满就追加，并补字符串结尾 '\0'。
+     * 必须补结尾：Mqtt_BufHasText 用 strstr 搜索，缺结尾会读到旧数据尾部造成误命中
+     * （实测出现过 CIPSTART 只收到 "K\r\n" 却判成命中 "OK" 的情况）。 */
     if (mqtt_rx_len < (MQTT_RX_BUF_SIZE - 1))
     {
         mqtt_rx_buf[mqtt_rx_len++] = b;
+        mqtt_rx_buf[mqtt_rx_len]   = 0;
     }
 }
 

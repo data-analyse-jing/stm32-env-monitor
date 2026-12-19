@@ -55,11 +55,13 @@ uint8_t ESP_Init(void)
     uint8_t retry;
 
     /* 模组和 STM32 同时上电，需先等它启动到 AT 接口可用；
-     * 启动窗口内发命令只会回 busy/OK 而不执行（抢跑）。 */
-    HAL_Delay(1500);
+     * 启动窗口内发命令只会回 busy/OK 而不执行（抢跑）。
+     * 2500ms：ESP-AT 默认 CWAUTOCONN=1，上电会先用存下的 AP 自动重连，
+     *          这段时间 AT 接口被占用，1500ms 容易整个探活窗口都撞 busy。 */
+    HAL_Delay(2500);
 
-    /* 1) 探活：AT 重试 3 次，每次间隔 300ms，避免单次抢跑失败就放弃 */
-    for (retry = 0; retry < 3; retry++)
+    /* 1) 探活：AT 重试 6 次、每次间隔 500ms，覆盖自动重连期（原 3 次×300ms 窗口太短） */
+    for (retry = 0; retry < 6; retry++)
     {
         ESP_BufClear();
         ESP_SendCmd("AT");
@@ -67,12 +69,14 @@ uint8_t ESP_Init(void)
         {
             break;
         }
-        HAL_Delay(300);
+        HAL_Delay(500);
     }
-    if (retry == 3)
+    if (retry == 6)
     {
+        printf("[ESP] AT no answer (6 tries)\r\n");
         return 0;
     }
+    printf("[ESP] AT ok (retry=%d)\r\n", (int)retry);
 
     /* 2) 设为 Station 站点模式（模组像手机一样去连上级路由器） */
     ESP_BufClear();
@@ -87,7 +91,7 @@ uint8_t ESP_Init(void)
 
 uint8_t ESP_JoinWiFi(const char *ssid, const char *pwd)
 {
-    char cmd[ESP_RX_BUF_SIZE];
+    char cmd[128];   /* 原 256：实际命令约 40 字符，缩小以降低栈占用（总栈 1KB） */
     uint8_t retry;
 
     /* 拼连网命令：AT+CWJAP="<ssid>","<pwd>" */

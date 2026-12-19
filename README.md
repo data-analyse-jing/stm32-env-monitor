@@ -143,8 +143,12 @@ EnvMonitor/
 | SHT30 读数固定、湿度异常偏低 | SCL/SDA 接反，I2C 处于半通信状态 | 核对 SCL→PB8、SDA→PB9，纠正后读数随环境实时变化 |
 | 网页 MQTTX 一直 Reconnecting | 网页客户端只能走 WebSocket，不能直连裸 TCP 1883；HTTPS 页面只允许加密 `wss://` | 协议选 `wss://broker.emqx.io:8084/mqtt`；裸 TCP 1883 留给 STM32 端 |
 | 误判「连接成功」实际未连上 | 老固件默认 ATE1 命令回显，回显行里含 `CONNECT` 子串被 `strstr` 假阳性命中 | 发 `ATE0` 关回显；握手以 CONNACK 二进制应答为准 |
-| TCP 已建成却被判建连失败 | 模组 busy 时 CIPSTATUS 未回 `STATUS:3`，旧逻辑把 `STATUS:3` 当唯一判据而误否决 | 判据改为「收到 CONNECT 且无 ERROR/FAIL/CLOSED」为准，`STATUS:3` 仅辅助确认；CIPSTATUS 重试 2 次并留 busy 消退时间 |
-| CIPSTART/CIPSEND 回 busy、link invalid | WiFi 刚 GOT IP 网络栈未就绪，命令连发被打断；或上次 TCP 残留未关 | AT 命令串行执行（官方），必须等上一条应答；JoinWiFi 后延时 800ms、命令间留延时；CIPSTART 前先发 `AT+CIPCLOSE` 清残留，失败重试 |
+| TCP 已建成却被判建连失败 | 模组 busy 时 CIPSTATUS 未回 `STATUS:3`，旧逻辑把 `STATUS:3` 当唯一判据而误否决 | 判据几经迭代，最终定为「等 `OK` 终态 + `CIPSTATUS` 必须 `STATUS:3`」（详见 `docs` 台账 D9）；CIPSTATUS 重试 4 次并留 busy 消退时间 |
+| 串口只有 `AT probe: len=0`，模组一个字节都不回 | 底板 RX/TX 两根信号线错插到面包板 3.3V 电源轨 | 按 PA2→底板 RX、PA3→底板 TX 交叉重接，VCC 单独接 5V |
+| `[MQTT] AT FAIL` / `ATE0 FAIL`，整轮连接直接放弃 | 启动阶段命令只给 1 次、1s 超时，失败即 `return 0`；join WiFi 后模组仍在 busy 窗口（同板 `ESP_Init` 的 AT 有 6 次重试，从未失败过） | 抽 `Mqtt_CmdRetry()`：AT 6 次 / ATE0 3 次 / CIPMUX 3 次；join WiFi 后延时提到 2500ms |
+| 缓冲 `rx_len=0` 却命中 `busy`；或只收到 `K\r\n` 却判成命中 `OK` | `BufClear` 只清长度不清 `buf[0]`，`OnRxByte` 追加后不写 `'\0'`，`strstr` 读到上一轮旧数据尾部 | `BufClear` 同时置 `buf[0]=0`；`OnRxByte` 每次追加后补 `buf[len]=0` |
+| CIPSTART 先报成功、随后 `STATUS:2`，下一轮直接 `ERROR` | 把 `CONNECT`（开始握手）当成已连上，500ms 后就查状态并发 `CIPCLOSE`，掐断进行中的握手、留下残留状态 | 等 `OK` 终态（10s）再查状态；`CIPSTATUS` 轮询 4 次必须 `STATUS:3`；终态结束才执行 CIPCLOSE |
+| CIPSTART/CIPSEND 回 busy、link invalid | WiFi 刚 GOT IP 网络栈未就绪，命令连发被打断；或上次 TCP 残留未关 | AT 命令串行执行（官方），必须等上一条应答；JoinWiFi 后延时已提到 2500ms、命令间留延时；CIPSTART 前先发 `AT+CIPCLOSE` 清残留，失败重试 |
 | SUBSCRIBE 后无 SUBACK、后续发布也失败 | 老固件回 `>` 后 UART 缓冲未就绪，立刻灌二进制易丢首字节；上一包 `OK >` 残留文本污染 SUBACK 二进制匹配 | `>` 后留约 10ms 再发二进制；等 SUBACK 前先清接收缓冲；以 `Recv N bytes` + `SEND OK` 判断协议栈是否发出 |
 | 裸接模组 + CH340 3.3V 供电掉线 | 模组发射峰值电流不足 | 底板 VCC 接 5V、共地；STM32 板只靠 ST-LINK 供电时板上 5V 脚可能没电，需板载 USB 供 5V |
 
