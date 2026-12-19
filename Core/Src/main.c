@@ -69,6 +69,8 @@ UART_HandleTypeDef huart2;
 
 /* USER CODE BEGIN PV */
 static uint8_t alarm_flag = 0;   /* 0=正常，1=报警中，上电先正常 */
+static uint8_t led_cmd  = 0;     /* 云端命令期望的 LED 状态：0=灭，1=亮（主循环维持，报警优先） */
+static uint8_t beep_cmd = 0;     /* 云端命令期望的蜂鸣器状态：0=停，1=响 */
 static uint8_t rx_byte = 0;                    /* USART1 单次中断收到的一个字节 */
 static uint8_t rx2_byte = 0;                   /* USART2 单次中断收到的一个字节（ESP8266） */
 static ProtoFrame_t rx_frame;                   /* 解析完成的一帧 */
@@ -139,28 +141,35 @@ static void ui_task(float temp, float humi)
 }
 
 /* 云端下行命令回调：mqtt 解析出主题 + 载荷后调用，按载荷映射到本地动作。
- * 约定载荷（主题 envmonitor/cmd）：led_on / led_off / beep_on / beep_off */
+ * 约定载荷（主题 envmonitor/cmd）：led_on / led_off / beep_on / beep_off
+ * 注意：这里只记录"云端期望状态"并立即执行一次，真正维持由主循环输出层负责——
+ * 主循环每 500ms 有报警输出语句，若只在这里点一下，0.5 秒后就会被报警逻辑的
+ * Led_Off()/Beep_Off() 抹掉（实测 led_on 只亮一下即灭）。 */
 void Mqtt_OnDownPayload(const char *topic, const char *payload)
 {
     if (strcmp(topic, MQTT_TOPIC_DOWN) != 0) return;
 
     if (strcmp(payload, "led_on") == 0)
     {
+        led_cmd = 1;
         Led_On();
         printf("[MQTT] cmd: led_on\r\n");
     }
     else if (strcmp(payload, "led_off") == 0)
     {
+        led_cmd = 0;
         Led_Off();
         printf("[MQTT] cmd: led_off\r\n");
     }
     else if (strcmp(payload, "beep_on") == 0)
     {
+        beep_cmd = 1;
         Beep_On();
         printf("[MQTT] cmd: beep_on\r\n");
     }
     else if (strcmp(payload, "beep_off") == 0)
     {
+        beep_cmd = 0;
         Beep_Off();
         printf("[MQTT] cmd: beep_off\r\n");
     }
@@ -315,7 +324,10 @@ int main(void)
         }
     }
 
-    /* 4) 报警动作：报警态 LED 慢闪 + 蜂鸣器响；正常则熄灭停响 */
+    /* 4) 输出层：优先级 报警 > 云端命令 > 默认静默。
+     *    报警态：LED 慢闪 + 蜂鸣器响（安全优先，云端命令不覆盖告警）；
+     *    正常态：按云端命令记住的期望状态输出，不再无条件熄灭——
+     *    否则云端刚点亮的 LED 会在下一轮被这里的 Led_Off() 抹掉（实测现象：亮一下即灭）。 */
     if (alarm_flag)
     {
         Led_Toggle();
@@ -323,8 +335,8 @@ int main(void)
     }
     else
     {
-        Led_Off();
-        Beep_Off();
+        if (led_cmd)  Led_On();  else Led_Off();
+        if (beep_cmd) Beep_On(); else Beep_Off();
     }
 
     /* 5) 页面调度：画当前页 */
