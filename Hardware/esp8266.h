@@ -25,4 +25,9 @@ uint8_t ESP_JoinWiFi(const char *ssid, const char *pwd);
  */
 void ESP_OnRxByte(uint8_t b);
 
+/* WiFi 是否已就绪（最近一次 CWJAP 拿到 IP 且此后未判失败）。返回 1=就绪，0=未就绪。
+ * 用途：MQTT 离线重连前的门控 —— 无线层没通时一个 AT 命令都不该发。
+ */
+uint8_t ESP_IsWiFiReady(void);
+
 #endif

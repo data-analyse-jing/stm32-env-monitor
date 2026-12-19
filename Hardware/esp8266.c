@@ -10,6 +10,10 @@ extern UART_HandleTypeDef huart2;
 static char   esp_rx_buf[ESP_RX_BUF_SIZE];
 static volatile uint16_t esp_rx_len = 0;
 
+/* WiFi 就绪标志：CWJAP 拿到 IP 置 1，之后 CWJAP 失败置 0。
+ * 只由主循环写入，中断不碰；MQTT 离线重连前读它做门控。 */
+static volatile uint8_t esp_wifi_ready = 0;
+
 /* 清空接收缓冲（发新命令前调用，避免上一条的旧应答干扰判断） */
 static void ESP_BufClear(void)
 {
@@ -105,12 +109,19 @@ uint8_t ESP_JoinWiFi(const char *ssid, const char *pwd)
         ESP_SendCmd(cmd);
         if (ESP_WaitResp("GOT IP", 15000) == 1)
         {
+            esp_wifi_ready = 1;
             return 1;
         }
         HAL_Delay(2000);
     }
 
+    esp_wifi_ready = 0;
     return 0;
+}
+
+uint8_t ESP_IsWiFiReady(void)
+{
+    return esp_wifi_ready;
 }
 
 void ESP_OnRxByte(uint8_t b)

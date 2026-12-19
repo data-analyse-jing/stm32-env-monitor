@@ -1,4 +1,5 @@
 #include "mqtt.h"
+#include "esp8266.h"    /* 离线维护需要 WiFi 就绪门控与重新关联接口 */
 #include <string.h>
 #include <stdio.h>
 
@@ -18,16 +19,30 @@ static volatile uint16_t mqtt_rx_len = 0;
 /* 连接状态与心跳计时 */
 static volatile uint8_t  mqtt_connected = 0;   /* 1=握手成功、在线；0=离线/待重连 */
 static uint32_t last_ping_tick = 0;            /* 最近一次发 PINGREQ 的时刻（HAL_GetTick） */
+static uint8_t  publish_fail_cnt = 0;          /* 连续发布失败次数，达阈值主动判离线 */
+
+/* 前置声明：清缓冲前要先榨出已到达的下行帧，解析函数实现在文件后半段 */
+static void Mqtt_ParseDownFrame(void);
 
 /* ====================== 底层收发辅助 ====================== */
 
-/* 清空接收缓冲（发新命令前调用，避免上一条旧应答干扰判断）。
- * 必须同时清 buf[0]：Mqtt_BufHasText 用 strstr 按 '\0' 结尾搜索，
- * 只清长度不清内容时，上一轮的 OK/ERROR/busy 会被当成本轮应答命中（实测 rx_len=0 却 busy=1）。 */
-static void Mqtt_BufClear(void)
+/* 纯复位：只清长度与首字节，不做任何解析 */
+static void Mqtt_BufReset(void)
 {
     mqtt_rx_len = 0;
     mqtt_rx_buf[0] = 0;
+}
+
+/* 清空接收缓冲（发新命令前调用，避免上一条旧应答干扰判断）。
+ * 必须同时清 buf[0]：Mqtt_BufHasText 用 strstr 按 '\0' 结尾搜索，
+ * 只清长度不清内容时，上一轮的 OK/ERROR/busy 会被当成本轮应答命中（实测 rx_len=0 却 busy=1）。
+ * 清之前先解析掉已到达的下行 PUBLISH：Mqtt_Task 挂进主循环后，下行 +IPD 与 AT 应答共用这一块缓冲，
+ * 直接清会把云端刚下发、还没来得及解析的命令吞掉。
+ * 仅在已握手在线时解析：建连/重连途中没有订阅关系，缓冲里不该有合法下行帧，不解析可避免误触发动作。 */
+static void Mqtt_BufClear(void)
+{
+    if (mqtt_connected) Mqtt_ParseDownFrame();
+    Mqtt_BufReset();
 }
 
 /* 阻塞发送一串文本（不含结尾换行），超时 100ms */
@@ -361,10 +376,29 @@ uint8_t Mqtt_Publish(const char *json)
 
     /* 失败重试 1 次：实测运行中出现过单次 SEND OK FAIL（缓冲 busy s...）、下一周期又恢复，
      * 说明是模组协议栈瞬时忙，不是链路断。理由：丢一条数据没必要，退避 300ms 再发一次即可。 */
-    if (Mqtt_TcpSendData(pkt, pkt_len) == 1) return 1;
+    if (Mqtt_TcpSendData(pkt, pkt_len) == 1)
+    {
+        publish_fail_cnt = 0;
+        return 1;
+    }
     HAL_Delay(300);
     Mqtt_BufClear();
-    return Mqtt_TcpSendData(pkt, pkt_len);
+    if (Mqtt_TcpSendData(pkt, pkt_len) == 1)
+    {
+        publish_fail_cnt = 0;
+        return 1;
+    }
+
+    /* 主动断线判据：CLOSED 是模组被动上报，可能丢（与本模块缓冲清空同批次被冲掉），
+     * 因此再补一条主动探测 —— 连续 3 个发布周期（约 7.5s）都发不出去，判定链路已断，
+     * 交回离线维护走重连。依据：SEND OK 是模组 TCP 发送成功的确认，长期拿不到即传输层不可用。 */
+    if (++publish_fail_cnt >= 3)
+    {
+        publish_fail_cnt = 0;
+        mqtt_connected = 0;
+        printf("[MQTT] publish fail x3 -> offline\r\n");
+    }
+    return 0;
 }
 
 void Mqtt_OnRxByte(uint8_t b)
@@ -399,29 +433,32 @@ static void Mqtt_ParseDownFrame(void)
     const uint8_t *data;
     char topic[40];
     char payload[80];
+    /* 长度快照：中断随时在往缓冲追加字节，全程用局部变量判断，
+     * 避免解析中途 mqtt_rx_len 变大导致长度校验与数据拷贝错位 */
+    const uint16_t len = mqtt_rx_len;
 
     /* 1) 定位 "+IPD," */
-    while (i + 5 <= mqtt_rx_len)
+    while (i + 5 <= len)
     {
         if (mqtt_rx_buf[i] == '+' && mqtt_rx_buf[i+1] == 'I' && mqtt_rx_buf[i+2] == 'P'
             && mqtt_rx_buf[i+3] == 'D' && mqtt_rx_buf[i+4] == ',') break;
         i++;
     }
-    if (i + 5 > mqtt_rx_len) return;
+    if (i + 5 > len) return;
 
     /* 2) 解析逗号后的长度数字 */
     p = i + 5;
     dlen = 0;
-    while (p < mqtt_rx_len && mqtt_rx_buf[p] >= '0' && mqtt_rx_buf[p] <= '9')
+    while (p < len && mqtt_rx_buf[p] >= '0' && mqtt_rx_buf[p] <= '9')
     {
         dlen = dlen * 10 + (mqtt_rx_buf[p] - '0');
         p++;
     }
-    if (p >= mqtt_rx_len || mqtt_rx_buf[p] != ':') return;
+    if (p >= len || mqtt_rx_buf[p] != ':') return;
     p++;   /* 跳过冒号 */
 
     /* 3) 冒号后 data 长度应为 dlen，越界丢弃 */
-    if (dlen == 0 || p + dlen > mqtt_rx_len) return;
+    if (dlen == 0 || p + dlen > len) return;
     data = &mqtt_rx_buf[p];
 
     /* 4) 解析 PUBLISH 固定头：b0 高 4 位必须是 0x3（PUBLISH）；b1=剩余长度 */
@@ -438,38 +475,135 @@ static void Mqtt_ParseDownFrame(void)
     memcpy(payload, &data[4 + tlen], pllen); payload[pllen] = '\0';
 
     Mqtt_OnDownPayload(topic, payload);
-    Mqtt_BufClear();   /* 解析完清缓冲，避免同一帧重复处理 */
+    Mqtt_BufReset();   /* 解析完复位缓冲，避免同一帧重复处理（用纯复位，防止递归回解析） */
 }
 
 /* 发心跳 PINGREQ：报文 C0 00（类型 0xC0，剩余长度 0）；无需等 PINGRESP */
 static void Mqtt_SendPing(void)
 {
     uint8_t ping[] = { 0xC0, 0x00 };
-    Mqtt_TcpSendData(ping, sizeof(ping));
+
+    /* 心跳发不出去 = 传输层已不可用（CIPSEND/'>'/SEND OK 任一环节失败），
+     * 直接判离线交给重连，比等下一轮 publish 连续失败更快恢复。 */
+    if (Mqtt_TcpSendData(ping, sizeof(ping)) == 0)
+    {
+        mqtt_connected = 0;
+        printf("[MQTT] ping FAIL -> offline\r\n");
+        return;
+    }
     last_ping_tick = HAL_GetTick();
 }
 
-/* 断线检测：缓冲出现 CLOSED 判定离线 */
+/* 断线检测：缓冲出现 AT 层上报的 CLOSED 判定离线。
+ * 判离线后必须立刻复位缓冲：否则旧的 "CLOSED" 会一直留在缓冲里，
+ * 主循环每 500ms 判一次离线，重连刚成功又被旧文本打回离线（无限重连）。 */
 static void Mqtt_CheckOffline(void)
 {
-    if (Mqtt_BufHasText("CLOSED")) mqtt_connected = 0;
+    const char *closed = strstr((const char *)mqtt_rx_buf, "CLOSED");
+    const char *ipd;
+
+    if (closed == NULL) return;
+
+    /* 位置判据：CLOSED 若出现在 +IPD 之后，说明它属于下行载荷内容（云端发的字符串里恰好含这 6 个字母），
+     * 不是模组上报的断线，不能据此判离线。只有 CLOSED 在 +IPD 之前（或无 +IPD）才是 AT 层的真实断线信号。 */
+    ipd = strstr((const char *)mqtt_rx_buf, "+IPD,");
+    if (ipd != NULL && ipd < closed) return;
+
+    mqtt_connected = 0;
+    Mqtt_BufReset();
+    printf("[MQTT] link CLOSED\r\n");
 }
 
-/* 主循环调度：离线直接返回；在线则检测断线、解析下行、周期心跳 */
+/* ====================== 离线维护：WiFi 门控 + 递增退避重连 ====================== */
+
+static uint32_t last_reconnect_tick = 0;    /* 上次尝试重连的时刻 */
+static uint8_t  reconnect_step      = 0;    /* 当前退避档位索引 */
+
+/* 退避表（ms）：每次失败升一档，第 4 档起固定 30s。
+ * 取值依据：单次 Mqtt_Connect 最坏要跑 4 轮 CIPSTART（每轮最多 10s 等终态），
+ * 失败后需要给模组协议栈与无线层恢复时间，密集重连会把 AT 口顶进 busy（官方 FAQ：命令线性处理）。 */
+static const uint32_t reconnect_backoff_ms[] = { 5000, 10000, 20000, 30000 };
+#define RECONNECT_STEP_MAX   3
+#define WIFI_JOIN_FAIL_MAX   3      /* 连续多少次 MQTT 重连失败后，判定无线层也掉了，重新 CWJAP */
+
+/* 离线时调用：门控 + 退避 + 重连。
+ * 门控依据：WiFi 没拿到 IP 时 CIPSTART 必然失败，此时发命令只会白占 AT 口并制造 busy，
+ * 因此必须先确认 ESP_IsWiFiReady() 才允许进 MQTT 建连。 */
+static void Mqtt_OfflineMaintain(void)
+{
+    static uint8_t mqtt_fail_cnt = 0;
+
+    /* 门控：无线层没就绪，直接返回，一个 AT 命令都不发 */
+    if (!ESP_IsWiFiReady()) return;
+
+    /* 退避：距上次尝试未满当前档位间隔则返回 */
+    if (last_reconnect_tick != 0 &&
+        (HAL_GetTick() - last_reconnect_tick) < reconnect_backoff_ms[reconnect_step])
+    {
+        return;
+    }
+
+    if (Mqtt_Reconnect())
+    {
+        reconnect_step = 0;
+        mqtt_fail_cnt  = 0;
+        printf("[MQTT] reconnect OK\r\n");
+    }
+    else
+    {
+        if (reconnect_step < RECONNECT_STEP_MAX) reconnect_step++;
+        printf("[MQTT] reconnect FAIL (next in %lus)\r\n",
+               (unsigned long)(reconnect_backoff_ms[reconnect_step] / 1000));
+
+        /* 连续多次建连失败 → 无线层可能已掉（热点关了/换信道/模组掉线），
+         * 重新 CWJAP 关联一次；这是「断线自愈」的完整闭环，不只是重试 TCP。 */
+        if (++mqtt_fail_cnt >= WIFI_JOIN_FAIL_MAX)
+        {
+            mqtt_fail_cnt = 0;
+            printf("[MQTT] rejoin WiFi ...\r\n");
+            if (ESP_JoinWiFi(ESP_WIFI_SSID, ESP_WIFI_PWD))
+            {
+                printf("[MQTT] rejoin WiFi OK\r\n");
+                HAL_Delay(2500);   /* 与上电路径一致：GOT IP 后网络栈仍忙 */
+            }
+            else
+            {
+                printf("[MQTT] rejoin WiFi FAIL\r\n");
+            }
+        }
+    }
+    last_reconnect_tick = HAL_GetTick();
+}
+
+/* 主循环调度：在线则检测断线、解析下行、周期心跳；离线则走门控 + 退避重连。
+ * 在主循环反复调用（建议 500ms 一次）；不在中断里调用。
+ * 注意：内部重连是阻塞的，最坏一次会占住主循环数十秒（裸机 super-loop 的取舍，见台账 D10）。 */
 void Mqtt_Task(void)
 {
-    if (!mqtt_connected) return;
-
-    Mqtt_CheckOffline();
-    if (!mqtt_connected) return;
-
-    Mqtt_ParseDownFrame();
-
-    /* 周期心跳：距上次 PINGREQ 超过 KeepAlive 则发一次 */
-    if ((HAL_GetTick() - last_ping_tick) >= (uint32_t)MQTT_KEEPALIVE_S * 1000)
+    if (mqtt_connected)
     {
-        Mqtt_SendPing();
+        /* 顺序有讲究：先查断线（CLOSED 是真实断线信号，漏检会让重连延后），再解析下行。
+         * 误判风险已由 Mqtt_CheckOffline 内部的位置判据排除（+IPD 之后的 CLOSED 属于载荷内容）。 */
+        Mqtt_CheckOffline();
+        if (mqtt_connected)
+        {
+            Mqtt_ParseDownFrame();
+            /* 无未完成下行帧时清掉 AT 应答文本残留。
+             * 必须清：Task 常驻后缓冲不再被每条命令复位，SEND OK/OK 等文本会持续累积，
+             * 512 字节填满后 Mqtt_OnRxByte 直接丢弃新字节，链路会「无声死亡」。
+             * 含 "+IPD," 时保留：说明一帧下行只收到一半，留给下一轮 Task 重组。 */
+            if (!Mqtt_BufHasText("+IPD,")) Mqtt_BufReset();
+
+            /* 周期心跳：距上次 PINGREQ 超过 KeepAlive 则发一次 */
+            if ((HAL_GetTick() - last_ping_tick) >= (uint32_t)MQTT_KEEPALIVE_S * 1000)
+            {
+                Mqtt_SendPing();
+            }
+            return;
+        }
     }
+
+    Mqtt_OfflineMaintain();
 }
 
 uint8_t Mqtt_IsConnected(void)
@@ -482,6 +616,12 @@ uint8_t Mqtt_Reconnect(void)
 {
     mqtt_connected = 0;
     if (Mqtt_Connect() == 0) return 0;
-    if (Mqtt_Subscribe() == 0) return 0;
+    /* 握手成功但订阅失败：收不到下行命令，视为未就绪，交回离线维护走退避重连，
+     * 避免「在线却聋」的半可用状态被当成正常（依据：MQTT 3.1.1 SUBACK 失败码非 0 即订阅未成立）。 */
+    if (Mqtt_Subscribe() == 0)
+    {
+        mqtt_connected = 0;
+        return 0;
+    }
     return 1;
 }
