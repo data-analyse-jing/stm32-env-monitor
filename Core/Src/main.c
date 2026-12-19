@@ -71,6 +71,9 @@ UART_HandleTypeDef huart2;
 static uint8_t alarm_flag = 0;   /* 0=正常，1=报警中，上电先正常 */
 static uint8_t led_cmd  = 0;     /* 云端命令期望的 LED 状态：0=灭，1=亮（主循环维持，报警优先） */
 static uint8_t beep_cmd = 0;     /* 云端命令期望的蜂鸣器状态：0=停，1=响 */
+static volatile uint8_t cmd_echo_flag = 0;   /* 1=有待回显的下行命令，主循环顶层打印 */
+static char     cmd_echo_buf[16];            /* 待回显的命令文本 */
+static uint16_t cmd_cnt = 0;                 /* 累计收到的有效命令数（验收对账用） */
 static uint8_t rx_byte = 0;                    /* USART1 单次中断收到的一个字节 */
 static uint8_t rx2_byte = 0;                   /* USART2 单次中断收到的一个字节（ESP8266） */
 static ProtoFrame_t rx_frame;                   /* 解析完成的一帧 */
@@ -140,6 +143,20 @@ static void ui_task(float temp, float humi)
     }
 }
 
+/* 登记一条待回显的下行命令。
+ * 为什么不在回调里直接 printf：
+ * 1) 回调可能从 Mqtt_Publish → Mqtt_TcpSendData → Mqtt_BufClear → Mqtt_ParseDownFrame 的深处触发，
+ *    此时栈上已压了 pkt[256] + cmd[64]，总栈仅 1KB，再进 printf 有溢出风险；
+ * 2) 即使用 printf 打出来，也会被每 2.5s 一行 publish OK 与每 0.5s 一帧二进制协议帧立刻冲走，肉眼抓不到。
+ * 统一交主循环顶层打印：栈最浅、时序稳定，且带累计序号可自证。 */
+static void Cmd_Echo(const char *text)
+{
+    strncpy(cmd_echo_buf, text, sizeof(cmd_echo_buf) - 1);
+    cmd_echo_buf[sizeof(cmd_echo_buf) - 1] = '\0';
+    cmd_echo_flag = 1;
+    cmd_cnt++;
+}
+
 /* 云端下行命令回调：mqtt 解析出主题 + 载荷后调用，按载荷映射到本地动作。
  * 约定载荷（主题 envmonitor/cmd）：led_on / led_off / beep_on / beep_off
  * 注意：这里只记录"云端期望状态"并立即执行一次，真正维持由主循环输出层负责——
@@ -153,29 +170,29 @@ void Mqtt_OnDownPayload(const char *topic, const char *payload)
     {
         led_cmd = 1;
         Led_On();
-        printf("[MQTT] cmd: led_on\r\n");
+        Cmd_Echo("led_on");
     }
     else if (strcmp(payload, "led_off") == 0)
     {
         led_cmd = 0;
         Led_Off();
-        printf("[MQTT] cmd: led_off\r\n");
+        Cmd_Echo("led_off");
     }
     else if (strcmp(payload, "beep_on") == 0)
     {
         beep_cmd = 1;
         Beep_On();
-        printf("[MQTT] cmd: beep_on\r\n");
+        Cmd_Echo("beep_on");
     }
     else if (strcmp(payload, "beep_off") == 0)
     {
         beep_cmd = 0;
         Beep_Off();
-        printf("[MQTT] cmd: beep_off\r\n");
+        Cmd_Echo("beep_off");
     }
     else
     {
-        printf("[MQTT] cmd unknown: %s\r\n", payload);
+        Cmd_Echo(payload);   /* 未识别命令也回显，便于排查发了什么 */
     }
 }
 
@@ -373,6 +390,14 @@ int main(void)
                 printf("[MQTT] publish FAIL\r\n");
             }
         }
+    }
+
+    /* 6.7) 下行命令回显：统一在主循环顶层打印（栈最浅、时序稳定），带累计序号便于对账。
+     *      只打一次，打完清标志；命令本身已在回调里立即执行，这里只负责留痕。 */
+    if (cmd_echo_flag)
+    {
+        cmd_echo_flag = 0;
+        printf("[MQTT] >>> CMD %s (total %d) <<<\r\n", cmd_echo_buf, (int)cmd_cnt);
     }
 
     /* 7) 处理中断收到的下行命令帧（中断只置标志，这里才做解析后的动作） */
